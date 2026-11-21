@@ -629,9 +629,6 @@ def build_song(track_data, title, artist, tempo):
 
 
 # ---------------------------------------------------------------- lyrics/lrc
-def time_of(measure_times, mi, frac_in_measure, spq):
-    return measure_times[mi] + float(frac_in_measure) * spq
-
 
 def compute_lyric_times(measures, lyrics, tempo):
     """Map each syllable to nearest beat time (honoring tempo changes)."""
@@ -726,7 +723,7 @@ _STOPWORDS = {
 }
 
 
-def align_to_reference(timed, ref_text, artist=None, gap=1.9):
+def align_to_reference(timed, ref_text, artist=None, gap=1.9, verify=True):
     """Align OCR syllables (with times) to reference lyric lines.
     Returns [(t, line_text)] using reference text verbatim, or None if the
     reference doesn't check out well enough to use.
@@ -734,8 +731,10 @@ def align_to_reference(timed, ref_text, artist=None, gap=1.9):
     A fetched/local reference lyric supplies the real line breaks (which
     the PDF alone doesn't reliably encode - a printed system in a tab can
     span more or less than one actual sung line), plus correct spelling.
-    But since a reference can come from a crowd-sourced database, every line
-    it wants to contribute has to earn its way in:
+
+    If verify=True (the default - used for anything auto-fetched from an
+    online, crowd-sourced source like LRCLIB), every line has to earn its
+    way in:
       1. Known ad/widget phrasing (ticket ads, "you might also like",
          "more by <artist>" carousels) is filtered out directly.
       2. Every remaining line is cross-referenced against what the PDF's own
@@ -743,7 +742,15 @@ def align_to_reference(timed, ref_text, artist=None, gap=1.9):
          PDF, not just a pattern match, or it's dropped outright. This is
          the general-purpose guard: it doesn't matter what a leftover line
          says or why it's there, if the PDF never produced anything close to
-         it, it can't be the song."""
+         it, it can't be the song.
+
+    If verify=False (used only for a lyrics.txt the user placed next to
+    their PDFs themselves), that verification is skipped - the user already
+    vouched for the text by supplying it directly, so a line the PDF's OCR
+    happened to miss entirely (a cut-off system, a bad scan, etc.) still
+    makes it into the chart instead of leaving a silent gap. This is safe
+    specifically because it's not reachable by anything scraped off a
+    website - only text the user chose to hand over."""
     import difflib
     # OCR words first (needed below to verify each reference line against
     # what the PDF actually contains, before any line is accepted).
@@ -834,9 +841,10 @@ def align_to_reference(timed, ref_text, artist=None, gap=1.9):
                    for on in _ocr_norms):
                 hits += 1
         return hits >= min(2, len(subst))
-    ref_lines = [l for l in ref_lines if _line_supported(l)]
-    if not ref_lines:
-        return None
+    if verify:
+        ref_lines = [l for l in ref_lines if _line_supported(l)]
+        if not ref_lines:
+            return None
 
     ref_words = []                      # (line_idx, word)
     for li, l in enumerate(ref_lines):
@@ -851,7 +859,6 @@ def align_to_reference(timed, ref_text, artist=None, gap=1.9):
     B = [w for _, w in ref_words]
     la, lb = len(A), len(B)
     GAPP = -0.45
-    import array
     score = [[0.0] * (lb + 1) for _ in range(la + 1)]
     back = [[0] * (lb + 1) for _ in range(la + 1)]
     for i in range(1, la + 1):
@@ -914,6 +921,7 @@ def write_lrc_ref(aligned, path, title, artist):
     with open(path, 'w', encoding='utf-8') as f:
         f.write('[ti:%s]\n[ar:%s]\n[re:pdf2gp]\n\n' % (title, artist))
         for t, line in aligned:
+            t = round(t, 2)  # so 59.996s is [01:00.00], not an invalid [00:60.00]
             f.write('[%02d:%05.2f]%s\n' % (int(t // 60), t % 60, line))
     return len(aligned)
 
@@ -1027,6 +1035,7 @@ def write_lrc(timed, path, title, artist, ref_text=None, gap=1.9):
         for L in lines:
             t = L['t']
             words = [spellcheck(w) for w in L['words']] if ref_pool else L['words']
+            t = round(t, 2)  # so 59.996s is [01:00.00], not an invalid [00:60.00]
             f.write('[%02d:%05.2f]%s\n' % (int(t // 60), t % 60, join(words)))
     return len(lines)
 
@@ -1106,6 +1115,7 @@ def convert(pdf_paths, out_path=None, lrc_path=None):
         lrc = lrc_path or os.path.splitext(base)[0] + '.lrc'
         timed = compute_lyric_times(all_measures, all_lyrics, tempo)
         ref = None
+        ref_is_local = False
         import glob as _g
         here = os.path.dirname(os.path.abspath(__file__))
         cands = (sorted(_g.glob(os.path.join(here, 'input', '*.txt')))
@@ -1117,6 +1127,7 @@ def convert(pdf_paths, out_path=None, lrc_path=None):
                 continue
             if ref.strip():
                 print('using reference lyrics: %s' % cand)
+                ref_is_local = True
                 break
             ref = None
         if ref is None:
@@ -1132,13 +1143,20 @@ def convert(pdf_paths, out_path=None, lrc_path=None):
         if ref is None:
             print('NOTE: no reference lyrics found (no .txt in input, auto-fetch found '
                   'none) - spelling will be raw OCR text with no spell-check pass.')
-        # If a reference is available, use it for line breaks and spelling -
-        # but ONLY the lines that pass verification against the PDF's own
-        # OCR (see align_to_reference()'s docstring). If nothing passes, or
-        # there's no reference at all, fall back to building lines straight
-        # from the PDF's own OCR (grouped by printed system), still
-        # spell-checked against the reference if one was found.
-        aligned = align_to_reference(timed, ref, artist) if ref else None
+        # If a reference is available, use it for line breaks and spelling.
+        # A reference the USER placed next to their PDFs themselves (a local
+        # .txt) is trusted as-is - they already vouched for it, so every line
+        # is kept even if the PDF's own OCR happened to miss that stretch
+        # (a cut-off system image, a bad scan, etc.) rather than leaving a
+        # gap. A reference pulled automatically from an online, crowd-sourced
+        # source (LRCLIB) is NOT automatically trusted - only lines that
+        # check out against the PDF's own OCR survive (see
+        # align_to_reference()'s docstring). If nothing passes, or there's no
+        # reference at all, fall back to building lines straight from the
+        # PDF's own OCR (grouped by printed system), still spell-checked
+        # against the reference if one was found.
+        aligned = (align_to_reference(timed, ref, artist, verify=not ref_is_local)
+                   if ref else None)
         if aligned:
             nl = write_lrc_ref(aligned, lrc, title, artist)
             print('wrote %s  (%d lines, verified against reference lyrics)' % (lrc, nl))

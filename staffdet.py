@@ -3,12 +3,6 @@ import cv2
 import numpy as np
 
 
-def load_strip(path):
-    img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-    # binarize: ink = 1
-    _, bw = cv2.threshold(img, 200, 1, cv2.THRESH_BINARY_INV)
-    return img, bw
-
 
 def find_staff_lines(bw):
     """Staff lines via uniform-grid fit (robust to dashed let-ring lines,

@@ -27,9 +27,11 @@ import os
 import re
 import json
 import wave
-import struct
-import math
 import subprocess
+try:
+    from glass_ui import GlassButton as _GlassButton  # ClipVault-style buttons
+except Exception:
+    _GlassButton = None
 import threading
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -511,6 +513,7 @@ def build_tone_tab(parent, ctx):
       messagebox         : tkinter.messagebox
     """
     tk = ctx["tk"]; COL = ctx["COL"]
+    from tkinter import ttk
     TONE_PRESETS = ctx["TONE_PRESETS"]
     log = ctx.get("log", print)
     find_exe = ctx["find_exe"]
@@ -591,10 +594,9 @@ def build_tone_tab(parent, ctx):
     summary.pack(fill="both", expand=True, padx=12, pady=(0, 8))
 
     is_bass_var = tk.BooleanVar(value=False)
-    tk.Checkbutton(right, text="Preview as bass", variable=is_bass_var,
-                   bg=C("card"), fg=C("fg"), selectcolor=C("field"),
-                   activebackground=C("card"), relief="flat", bd=0,
-                   font=("Segoe UI", 9)).pack(anchor="w", padx=12)
+    # the app's themed check box (ttk "TCheckbutton" style, card background)
+    ttk.Checkbutton(right, text="Preview as bass", variable=is_bass_var,
+                    style="TCheckbutton").pack(anchor="w", padx=12)
 
     status_var = tk.StringVar(value="")
     tk.Label(right, textvariable=status_var, font=("Segoe UI", 8),
@@ -739,7 +741,7 @@ def build_tone_tab(parent, ctx):
     btns.pack(fill="x", padx=12, pady=12)
 
     def _btn(text, cmd, accent=False):
-        b = tk.Button(btns, text=text, command=cmd, relief="flat", bd=0,
+        b = (_GlassButton or tk.Button)(btns, text=text, command=cmd, relief="flat", bd=0,
                       cursor="hand2", padx=12, pady=7, font=("Segoe UI Semibold", 9),
                       fg="white" if accent else C("fg"),
                       bg=C("accent") if accent else C("card2"),
@@ -763,6 +765,15 @@ def build_tone_tab(parent, ctx):
             rec_var.set("Load a project on the Main tab to see per-track "
                         "recommendations. You can still preview/import below.")
             return
+        auto = ctx.get("auto_tones")
+        if auto:
+            try:
+                txt = auto()
+            except Exception:
+                txt = ""
+            if txt:
+                rec_var.set(txt)
+                return
         out = []
         for t in tracks:
             recs = recommend_tones(t.get("name", ""), t.get("kind", "guitar"),

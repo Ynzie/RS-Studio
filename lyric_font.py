@@ -33,11 +33,21 @@ _LATIN_MAX = 0x024F
 
 
 def needs_custom_font(text):
-    """True if the text contains characters the default lyric font can't render."""
+    """True if the text contains characters the default lyric font can't render.
+    Checked against DLC Builder's exact built-in charset - it is NOT all of
+    Latin-1 (no ã, õ, Í, ý, £, `, ©...), so a code-point range test missed
+    letters that then showed as blanks in game."""
+    try:
+        from gp2rs import LYRICS_CHARSET as _cs
+    except Exception:
+        _cs = None
     for ch in text:
         if ch in "\r\n\t ":
             continue
-        if ord(ch) > _LATIN_MAX:
+        if _cs is not None:
+            if ch not in _cs:
+                return True
+        elif ord(ch) > _LATIN_MAX:
             return True
     return False
 

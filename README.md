@@ -15,11 +15,38 @@ Reads `.gp` (Guitar Pro 7/8) files directly. Extracts tempo maps, time signature
 **PDF tab import**
 No Guitar Pro file? Click **📄 Import PDF Tab** and hand RS Studio 1-3 Ultimate Guitar print-to-PDF tabs (bass/lead/rhythm) for a song — it reads the notes, rhythm, tempo, tuning, sections, and lyrics straight off the PDF and builds a `.gp5` file for you automatically, no lyrics file or extra prompts needed. If the PDF has a lyric line, RS Studio uses the timed `.lrc` pdf2gp builds from it directly (Auto-Fetch won't re-search or overwrite it). If pdf2gp can't read a tempo mark off the PDF it defaults to 120 BPM and logs a warning on the Log page — always double-check the BPM field after a PDF import.
 
-**AI lyric timestamping**
-Uses [Whisper](https://github.com/openai/whisper) (via `faster-whisper` / `stable-ts`) to generate word-level timestamps and sync lyrics to audio automatically. RS Studio installs the AI model on first use — no manual setup needed.
+**Automatic lyrics**
+As soon as the tab and audio are loaded, RS Studio uses the tab's own lyrics if it has them; otherwise it looks them up online (lrclib.net, Genius, lyrics.ovh) and, if only plain text turns up, times it to the singer's voice automatically - word by word: the vocals are separated from the music (demucs) and every word of the lyrics is lined up with the singing (forced alignment), so each word lights up in game when it's sung. Checked against the official Rocksmith vocals of real songs, about 9 in 10 lines start within 0.3 s of Ubisoft's timing. Lines it was unsure about are listed so you can give them a listen on Sync & Verify. Nothing to click - the line under the Lyrics box says what's happening.
 
 **Live Sync & Verify**
-Zoomable waveform viewer with a scrolling tab note overlay so you can see exactly where your notes land on the audio. Nudge the lead-in offset per-track, fine-tune BPM scaling, and adjust lyrics timing independently — all in real time before building.
+Scrolling tab and fretboard over the audio so you can see and hear exactly where your notes land. Nudge bar 1, fine-tune BPM scaling and lyric timing - changes go straight into the build.
+
+**Automatic line-up**
+The moment a tab and its audio are both loaded, RS Studio listens to the recording and works out where bar 1 of the tab falls (and fixes the BPM scale if the tab's tempo is slightly off) by matching the tab's notes to the onsets in the audio. Music repeats, so if the notes look right but a whole bar off, use **◀ 1 bar / 1 bar ▶** on Sync & Verify.
+
+**True tuning**
+At the same time it checks the tuning: how many cents the recording is off A440 (that becomes the arrangement's tuning pitch), and whether the recording is a half step (or more) away from how the tab is written - e.g. a song played in Eb standard but tabbed in E standard - in which case the strings are retuned to match, frets unchanged. Both values are shown (and editable) under DLC Output Configuration.
+
+**Automatic tones**
+Every track's tone starts on **Auto**. RS Studio listens to the recording and looks at how each part is played (power chords, palm mutes, open chords, bends, capo...) to decide whether it should sound clean, overdriven, distorted or acoustic, then borrows the complete tone - amp, cab, pedals and knob settings - from the most alike official Rocksmith part (`tone_library.json`, made from the official songs in the Rocksmith 2014 folder). Lead parts with a solo also get that song's matching solo tone, switched on for each solo and back after it, the way the official charts do it. A track named "Acoustic", "Clean"... or a Guitar Pro "Clean / Overdrive / Distortion Guitar" sound settles the kind of sound by itself. The pick shows in the sidebar and on the Tone page; choose a preset on the Main page to override it.
+
+**Hand positions**
+Where the fret hand sits (the highlighted frets on the neck) is picked by a model that learned from every official chart in the Rocksmith 2014 folder (`fhp_model.json`). It looks at each note or chord plus the notes around it - how far they reach, how fast they come, slides, bends, open strings - and places the hand the way Ubisoft's charters did. On parts of songs it never trained on it matches Ubisoft's hand position about 87% of the time on guitar and 82% on bass.
+
+**Song info from Spotify (optional)**
+Song names, albums, years and covers come from Apple's iTunes search. If you have Spotify Premium you can connect Spotify instead (Main page, *Song Info from Spotify*): it knows far more songs, and the song's real length helps pick the right YouTube upload. Spotify needs your own free app key - press *How to set it up* - and it stays on your PC (in `%APPDATA%\RS Studio\settings.json`), never in the app or this repo, so everyone sets up their own. The audio still comes from YouTube: Spotify doesn't allow downloading songs.
+
+**Chord names**
+Every chord shape gets the name shown above it in game - A5, Am, C/E, Dsus2, E7(no 3)... - written the way the official Rocksmith charts write them and following Ubisoft's Rocksmith Workshop chord-naming rules (learned from the ~30,000 named chords in the official songs, including flats like Db / Gb in songs tuned down a half step). Arpeggio shapes get "-arp" like the official ones.
+
+**CustomsForge posting guidelines**
+Builds follow CustomsForge's posting rules where the app can: the file is named *Artist - Song Title - Version* with a numbers-and-one-period version (the Version field on the Main page - raise it for every update you upload), the title loses extras like (feat. X), (Charter's Version), (Multitrack), (Multipitch) or (X's Cover), every build has Dynamic Difficulty, and the log warns when the song is an official Rocksmith song (on-disc, DLC or the Rocksmith 1 import - those can't be posted). Each build also writes *CustomsForge upload info.txt* with what the upload page asks for: year, duration, YouTube preview link, tunings, capo, whammy bar, 5/6-string bass, the featured artist for the Features field, and the file names.
+
+**Practice-sized sections**
+Rocksmith's section list and Riff Repeater step through a chart's sections, and in the official charts those are short - mostly 4 or 8 bars. A tab's section markers usually cover a whole verse or chorus, so long ones are cut where the music repeats or changes (a 16-bar verse becomes two or more "verse" sections), and a section led in by pickup notes starts on the pickup, the way Ubisoft does it.
+
+**CustomsForge-ready builds**
+Every build follows the CustomsForge charting standards: the first beat on the 10-second mark with two empty count-in measures, ~2 s of silence after the song, a preview starting at the chorus, DLC Builder's ML dynamic difficulty, and your charter name on the chart. It also runs the same checks DLC Builder's "Validate Arrangements" does (issue codes I01-I42 / V01-V03) and lists anything that needs fixing on the Log page.
 
 **Dynamic Difficulty**
 The bundled DLC Builder packer (`RSDDC_Build2`) generates beginner/intermediate/expert difficulty tiers for your arrangements automatically as part of the PSARC build — exactly like official DLC. No separate DDC tool or step needed.
@@ -28,10 +55,10 @@ The bundled DLC Builder packer (`RSDDC_Build2`) generates beginner/intermediate/
 Packages everything (arrangement XMLs, vocals XML, audio, album art, dynamic difficulty) into a `.psarc` ready to drop into your Rocksmith DLC folder, using the bundled `RSDDC_Build2` packer. If your audio isn't already a `.wem`, RS Studio converts it for you — using a modern Wwise install (2019/2021/2022/2023) if you have one, via the bundled Wwise project templates.
 
 **Slopsmith integration**
-Optionally embeds Slopsmith Desktop (Electron) for additional sync verification and testing tools.
+The **Slopsmith** tab launches Slopsmith Desktop and embeds it right inside RS Studio for checking your chart on a 3D highway. Running Slopsmith in Docker instead? Enter its URL on the same tab to test the connection or open it in your browser.
 
 **Themeable UI**
-Dark and light modes. Eight accent colour presets (green, pink, orange, gold, cyan, blue, violet, red) plus a full colour picker. Your accent colour is saved between sessions.
+ClipVault's look: six themes (Cotton Candy, Royal Purple, Crimson, Toxic Green, Deep Blue, Lime) plus your own accent colour, picked on the Theme page and saved between sessions.
 
 **Zero-click dependency management**
 RS Studio automatically downloads `yt-dlp`, `ffmpeg`, `ffplay`, and the Whisper AI model on first launch — you don't need to install anything manually beyond Python itself.
@@ -53,6 +80,8 @@ Install with pip:
 ```
 pip install pillow stable-ts faster-whisper
 ```
+
+For the word-by-word lyric timing also install demucs (it brings torch + torchaudio): `pip install demucs`. The first run downloads the vocal separation model and the ~1.2 GB alignment model. Without it the lyrics are still timed, just less precisely.
 
 `tkinter` is included with standard Python on Windows. If it's missing (some Linux distros strip it), install `python3-tk` via your package manager.
 
@@ -121,11 +150,11 @@ This installs PyInstaller and the other packaging dependencies, then bundles eve
 
    Don't have a `.gp` file? Click **📄 Import PDF Tab** instead, pick 1-3 Ultimate Guitar print-to-PDF tabs for the song (bass/lead/rhythm), and RS Studio builds and loads a `.gp5` for you.
 
-2. **Fetch audio** — paste a YouTube URL into the **Audio URL** field and click **Auto-Fetch**. Audio, album art, and synced lyrics are all downloaded automatically.
+2. **Fetch audio** — paste a YouTube URL into the **Audio URL** field and click **Auto-Fetch** (or drop your own audio file in). Album art and lyrics are fetched, and the tab is lined up and tuning-checked against the recording, automatically.
 
-3. **Check your settings** — review Title, Artist, Album, Year, Song Delay, Volume, and which tracks are set to Lead / Rhythm / Bass.
+3. **Check your settings** — review Title, Artist, Album, Year, Volume, and which tracks are set to Lead / Rhythm / Bass.
 
-4. **Tune timing** — open the **Sync & Verify** page. Press **▶ Play** to hear the audio with notes scrolling over the waveform. Use the **Track leadin** nudge buttons to shift notes earlier or later. Adjust the **Lyrics offset** slider if lyrics feel off. Use **BPM scale** if the GP tempo doesn't match the recording.
+4. **Check timing** — open the **Sync & Verify** page and press **▶ Play**. If the notes are a whole bar off use **◀ 1 bar / 1 bar ▶**; for small offsets use the 0.05s / 0.1s / 0.5s nudges. **Lyrics offset** shifts the lyrics on their own.
 
 5. **Build** — click **✓ Build & Export PSARC** (or **⚡ Build** on the main page). RS Studio converts the audio, generates the chart XMLs, applies dynamic difficulty, and packages the `.psarc`.
 
@@ -145,14 +174,27 @@ This installs PyInstaller and the other packaging dependencies, then bundles eve
 |------|---------|
 | `gp2rs_studio.py` | Main GUI app — this is what you run |
 | `gp2rs.py` | Core converter: Guitar Pro → Rocksmith 2014 arrangement XML |
+| `gp_convert.py` | Converts older Guitar Pro files (`.gp3`/`.gp4`/`.gp5`/`.gpx`) into the `.gp` format `gp2rs.py` reads |
 | `wwise_convert.py` | WAV → WEM audio conversion via a modern Wwise install + bundled `wwise_templates/` |
 | `pdf2gp.py`, `staffdet.py`, `tabrec.py` | PDF tab import: turns Ultimate Guitar print-to-PDF tabs into a `.gp5` file (+ `digit_templates.npz` / `sig_templates.npz` template data) |
 | `lyrics_align.py`, `lyric_sync.py`, `lyric_font.py` | Lyrics fetching, AI timestamp alignment, and in-game lyric font/timing handling |
 | `tone_designer.py` | In-app tone/effects chain editor |
+| `tonematch.py`, `tabfeat.py`, `tone_library.json` | Automatic tones: measures the recording and how each part is played, picks clean / overdrive / distortion / acoustic, and borrows the most alike official Rocksmith tone (plus its solo tone) from the library |
+| `fhp_model.py`, `fhp_model.json` | Fret-hand positions (anchors): a model learned from the official charts that places the hand for each note and chord |
+| `spotify_meta.py` | Optional Spotify song info: your own Spotify login (PKCE, no secret in the app) and the song search |
+| `chord_names.py`, `chord_names_data.json` | Chord names for the chord shapes, the way the official charts name them |
+| `cf_check.py`, `official_songs.json` | CustomsForge posting guidelines: official-song check, title/version rules, upload-page details |
+| `wiki_art.py` | Album covers from the album's Wikipedia article (what CustomsForge asks for) |
+| `autosync.py` | Auto-align: finds where bar 1 of the tab is in the recording (and the BPM scale) by matching note onsets |
+| `structure.py` | Automatic sections for tabs without section markers: finds where the music changes and repeats, and names the parts from the lyrics (chorus, verse, bridge...) |
+| `chord_fingerings.py` | Chord fingerings learned from Rocksmith's own charts (generated table) |
+| `truetune.py` | True tuning: measures how many cents the recording is off A440, and whether it's a half step (or more) away from the tab's tuning |
+| `cdlc_check.py` | DLC Builder's arrangement validation (issue codes I01-I42, V01-V03), run on every build |
+| `glass_ui.py` | ClipVault-style glossy buttons, sidebar and Windows title bar colouring |
 | `RSDDC_Build2/` | Bundled DLC Builder-based packer — builds the final `.psarc` and generates Dynamic Difficulty; committed to the repo, not downloaded |
 | `_build_helper.py` | PyInstaller build logic used by `build_exe.bat` to produce the standalone `.exe` |
 
-> **Note:** `gp2rs_studio.py` is the actively maintained entry point. The other files are support modules called by the studio and should be kept in the same folder. `cst_template.py` is a leftover from an earlier Custom Song Toolkit pipeline and is no longer used, but is still bundled for now.
+> **Note:** `gp2rs_studio.py` is the actively maintained entry point. The other files are support modules called by the studio and should be kept in the same folder.
 
 ---
 
@@ -173,8 +215,8 @@ Make sure the `.lrc` file path is set in the Lyrics field on the Main page befor
 **Volume too loud in-game**
 Lower the Volume field (e.g. `-12` instead of `-8`) and rebuild.
 
-**AI timestamps need to be re-run**
-Click **🎙 Get Lyrics & Timestamps** on the Main page. RS Studio will re-download lyrics and re-run Whisper. `faster-whisper` is installed automatically on first use.
+**Lyrics are wrong or missing**
+Clear the Lyrics box to make RS Studio look them up again, or drop your own `.txt` / `.lrc` in it - a `.txt` is timed to the vocals automatically.
 
 **CDLC doesn't appear in Rocksmith**
 Make sure you have the CDLC enabler (D3DX9 patch) installed. Without it Rocksmith won't load custom songs.

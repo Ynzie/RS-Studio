@@ -164,7 +164,8 @@ def anchor_lines(plain_lines, all_words):
 def write_lrc(pairs, lrc_path):
     with open(lrc_path, "w", encoding="utf-8") as f:
         for (t, txt) in pairs:
-            t2 = max(0.0, t); m = int(t2) // 60; s = t2 - m * 60
+            # round first so 59.996s becomes [01:00.00], not an invalid [00:60.00]
+            t2 = round(max(0.0, t), 2); m = int(t2) // 60; s = t2 - m * 60
             f.write(f"[{m:02d}:{s:05.2f}]{txt}\n")
     return lrc_path
 
@@ -208,7 +209,21 @@ def align_lyrics(audio_path, lyrics_path, work_dir, log=print, status=None):
     # straight from where the voice actually is.
     pairs = None
     source = "demucs-VAD"
-    if align_audio != audio_path:            # we have an isolated vocal stem
+    word_entries = None
+    # 2a. BEST: forced alignment of the real lyric text to the vocal stem -
+    # every line AND word gets its own start time (see lyrics_align).
+    if align_audio != audio_path:
+        try:
+            import lyrics_align as _laf
+            if getattr(_laf, "forced_align_available", lambda: False)():
+                status("Lining the words up with the singing...")
+                _fa = _laf.forced_align_lines(align_audio, plain_lines, work_dir, log)
+                if _fa:
+                    pairs, word_entries = _fa
+                    source = "forced-alignment"
+        except Exception as _fe:
+            log(f"  [lyric_sync] forced alignment failed: {_fe}")
+    if not pairs and align_audio != audio_path:   # isolated stem: phrase onsets
         status("Detecting vocal phrases…")
         try:
             import lyrics_align as _lav
@@ -254,6 +269,18 @@ def align_lyrics(audio_path, lyrics_path, work_dir, log=print, status=None):
 
     lrc_path = os.path.splitext(lyrics_path)[0] + ".lrc"
     write_lrc(pairs, lrc_path)
+    # word-by-word timing from forced alignment, read by the build so each word
+    # lights up when it's sung (lines dragged on Sync & Verify keep it)
+    _wt = os.path.splitext(lrc_path)[0] + ".wordtimes.json"
+    try:
+        if word_entries:
+            import json as _json
+            with open(_wt, "w", encoding="utf-8") as _f:
+                _json.dump(word_entries, _f)
+        elif os.path.isfile(_wt):
+            os.remove(_wt)
+    except Exception:
+        pass
     words_json = None
     # We do NOT save a .words.json: it would hold WhisperX's transcribed (often
     # wrong) words, and the build + karaoke prefer it over the correct .lrc text.
@@ -269,8 +296,18 @@ def align_lyrics(audio_path, lyrics_path, work_dir, log=print, status=None):
     lt = [t for t, _x in pairs]
     log(f"  [lyric_sync] ✓ {len(pairs)} lines → {os.path.basename(lrc_path)} "
         f"(first={min(lt):.1f}s last={max(lt):.1f}s)")
+    # lines the aligner was unsure about (in testing, half of all misplaced
+    # lines were among the least certain eighth) - worth a listen on Sync
+    check = []
+    if word_entries:
+        check = [t for (t, _l), e in zip(pairs, word_entries)
+                 if e.get("score") is None or e["score"] < 0.1]
+        if check:
+            log("  [lyric_sync] lines to double-check on Sync & Verify: " +
+                ", ".join(f"{int(t) // 60}:{int(t) % 60:02d}" for t in check))
     return {"lrc": lrc_path, "words_json": words_json, "lines": len(pairs),
-            "source": source, "first": min(lt), "last": max(lt)}
+            "source": source, "first": min(lt), "last": max(lt),
+            "word_by_word": bool(word_entries), "check": check}
 
 
 if __name__ == "__main__":

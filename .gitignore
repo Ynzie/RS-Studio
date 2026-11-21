@@ -25,10 +25,27 @@
 !/lyrics_align.py
 !/lyric_sync.py
 !/lyric_font.py
-!/cst_template.py
 !/wwise_convert.py
 !/tone_designer.py
 !/gp_convert.py
+!/glass_ui.py
+!/cdlc_check.py
+!/autosync.py
+!/truetune.py
+!/structure.py
+!/chord_fingerings.py
+!/tabfeat.py
+!/tonematch.py
+!/tone_library.json
+!/fhp_model.py
+!/fhp_model.json
+!/spotify_meta.py
+!/chord_names.py
+!/chord_names_data.json
+!/cf_check.py
+!/official_songs.json
+!/wiki_art.py
+!/lyric_fa.py
 
 # PDF tab import (pdf2gp): turns Ultimate Guitar print-to-PDF tabs into a .gp5
 !/pdf2gp.py

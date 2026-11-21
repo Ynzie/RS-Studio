@@ -53,7 +53,9 @@ def find_wwise_console():
         p = os.path.join(root, "Authoring", "x64", "Release", "bin", "WwiseConsole.exe")
         if os.path.isfile(p):
             cands.append(p)
-        # walk as a fallback
+            continue
+        # walk only as a fallback - a full Wwise install is tens of thousands
+        # of files, and walking it on every build added seconds of dead time
         if os.path.isdir(root):
             for dp, _d, files in os.walk(root):
                 if "WwiseConsole.exe" in files:
@@ -118,7 +120,7 @@ def _make_preview_wav(wav_path, out_path, ffmpeg, start=30.0, dur=30.0, log=prin
         shutil.copy2(wav_path, out_path); return
     r = subprocess.run([ffmpeg, "-y", "-ss", str(start), "-t", str(dur), "-i", wav_path,
                         "-ar", "48000", "-ac", "2", "-sample_fmt", "s16", out_path],
-                       capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
+                       capture_output=True, text=True, errors="replace", creationflags=CREATE_NO_WINDOW)
     if r.returncode != 0 or not os.path.exists(out_path):
         log("  (preview clip fell back to full-length copy)")
         shutil.copy2(wav_path, out_path)
@@ -136,7 +138,7 @@ def _convert_one(console, template_zip, src_wav, dest_wem, log=print):
         wproj = os.path.join(tmp, "Template.wproj")
         args = [console, "generate-soundbank", wproj, "--platform", "Windows",
                 "--language", "English(US)", "--no-decode", "--quiet"]
-        r = subprocess.run(args, capture_output=True, text=True, timeout=900,
+        r = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=900,
                            creationflags=CREATE_NO_WINDOW)
         cache = os.path.join(tmp, ".cache", "Windows", "SFX")
         wems = glob.glob(os.path.join(cache, "*.wem")) if os.path.isdir(cache) else []
@@ -151,7 +153,7 @@ def _convert_one(console, template_zip, src_wav, dest_wem, log=print):
 
 
 def wav_to_wem(wav_path, dest_wem, work_root, cst_hint=None, ffmpeg=None,
-               quality=4, log=print):
+               quality=4, log=print, preview_start=30.0):
     """Convert wav_path -> dest_wem (+ a *_preview.wem). Returns
     (wem_path, preview_wem_path). cst_hint is ignored (kept for call-compat)."""
     console, major = find_wwise_console()
@@ -166,7 +168,7 @@ def wav_to_wem(wav_path, dest_wem, work_root, cst_hint=None, ffmpeg=None,
     # preview clip
     preview_wem = dest_wem.rsplit(".", 1)[0] + "_preview.wem"
     prev_wav = os.path.join(work_root, "_preview_src.wav")
-    _make_preview_wav(wav_path, prev_wav, ffmpeg, log=log)
+    _make_preview_wav(wav_path, prev_wav, ffmpeg, start=preview_start, log=log)
     try:
         _convert_one(console, template_zip, prev_wav, preview_wem, log=log)
         log(f"  preview wem ready: {os.path.basename(preview_wem)}")

@@ -10,7 +10,6 @@ or missing builds that were very hard to diagnose. A plain .py file sitting
 here removes both failure modes entirely.
 """
 import os
-import sys
 
 import PyInstaller.__main__
 
@@ -50,11 +49,23 @@ args += ['--exclude-module=' + m for m in [
 for mod_file, mod_name in [
     ('wwise_convert.py', 'wwise_convert'),
     ('tone_designer.py', 'tone_designer'),
+    ('glass_ui.py', 'glass_ui'),
+    ('cdlc_check.py', 'cdlc_check'),
+    ('autosync.py', 'autosync'),
+    ('truetune.py', 'truetune'),
+    ('structure.py', 'structure'),
+    ('chord_fingerings.py', 'chord_fingerings'),
+    ('tabfeat.py', 'tabfeat'),
+    ('tonematch.py', 'tonematch'),
+    ('fhp_model.py', 'fhp_model'),
+    ('spotify_meta.py', 'spotify_meta'),
+    ('chord_names.py', 'chord_names'),
+    ('cf_check.py', 'cf_check'),
+    ('wiki_art.py', 'wiki_art'),
     ('gp_convert.py', 'gp_convert'),
     ('lyric_sync.py', 'lyric_sync'),
     ('lyrics_align.py', 'lyrics_align'),
     ('lyric_font.py', 'lyric_font'),
-    ('cst_template.py', 'cst_template'),
     ('pdf2gp.py', 'pdf2gp'),
     ('staffdet.py', 'staffdet'),
     ('tabrec.py', 'tabrec'),
@@ -62,6 +73,26 @@ for mod_file, mod_name in [
     path = here + mod_file
     if os.path.exists(path):
         args += ['--add-data=' + path + os.pathsep + '.', '--hidden-import=' + mod_name]
+
+# Forced lyric alignment script - run by the external Python, so data only
+if os.path.exists(here + 'lyric_fa.py'):
+    args += ['--add-data=' + here + 'lyric_fa.py' + os.pathsep + '.']
+
+# The official-tone library used by tonematch.py (automatic tones)
+if os.path.exists(here + 'tone_library.json'):
+    args += ['--add-data=' + here + 'tone_library.json' + os.pathsep + '.']
+
+# Official Rocksmith songs (CustomsForge doesn't allow CDLC of them) for cf_check.py
+if os.path.exists(here + 'official_songs.json'):
+    args += ['--add-data=' + here + 'official_songs.json' + os.pathsep + '.']
+
+# Chord-name tables used by chord_names.py
+if os.path.exists(here + 'chord_names_data.json'):
+    args += ['--add-data=' + here + 'chord_names_data.json' + os.pathsep + '.']
+
+# The hand-position model used by fhp_model.py
+if os.path.exists(here + 'fhp_model.json'):
+    args += ['--add-data=' + here + 'fhp_model.json' + os.pathsep + '.']
 
 # PDF-to-GP support - bundle its template data files and the extra heavy
 # libs it needs, only if pdf2gp.py is actually present.

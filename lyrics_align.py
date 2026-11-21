@@ -59,7 +59,7 @@ def _candidate_pythons():
         for ver in ("3.13", "3.12", "3.11", "3.10"):
             try:
                 out = subprocess.run(["py", f"-{ver}", "-c", "import sys;print(sys.executable)"],
-                                     capture_output=True, text=True, timeout=8,
+                                     capture_output=True, text=True, errors="replace", timeout=8,
                                      creationflags=CREATE_NO_WINDOW)
                 p = (out.stdout or "").strip()
                 # skip the Microsoft Store shim (WindowsApps) — it can't run ML.
@@ -94,7 +94,7 @@ def real_python():
         try:
             out = subprocess.run(
                 [p, "-c", "import sys;print('%d.%d' % sys.version_info[:2])"],
-                capture_output=True, text=True, timeout=8,
+                capture_output=True, text=True, errors="replace", timeout=8,
                 creationflags=CREATE_NO_WINDOW)
             ver = (out.stdout or "").strip()
             if not ver:
@@ -110,10 +110,6 @@ def real_python():
     _PROBE_CACHE["real"] = chosen
     return chosen
 
-
-def _ml_python():
-    """Alias kept for callers that expect the ML interpreter."""
-    return real_python()
 
 
 def _have(module, py=None):
@@ -157,7 +153,7 @@ def isolate_vocals(audio_path, work_dir, log=print):
         cmd = [py, "-m", "demucs", "--two-stems", "vocals",
                "-n", "htdemucs", "-o", out_root, audio_path]
         log("  [align] isolating vocals with demucs… (first run downloads the model)")
-        r = subprocess.run(cmd, capture_output=True, text=True,
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
                            creationflags=CREATE_NO_WINDOW)
         if r.returncode != 0:
             log(f"  [align] demucs failed: {(r.stderr or '')[-300:]}")
@@ -190,14 +186,34 @@ def vocal_phrase_onsets(wav_path, log=print):
     when there are vocals, so each burst of energy is a sung phrase."""
     import wave
     import contextlib
+    HOP = 0.05  # 50 ms analysis windows
+    energies = []
+    # numpy first: audioop is gone from Python 3.13+ (the .exe is built with a
+    # newer Python, so this step used to be skipped there without a word)
+    try:
+        import numpy as np
+        with contextlib.closing(wave.open(wav_path, "rb")) as wf:
+            sr, sw, ch, nfr = wf.getframerate(), wf.getsampwidth(), wf.getnchannels(), wf.getnframes()
+            raw = wf.readframes(nfr)
+        x = np.frombuffer(raw, dtype={1: np.uint8, 2: np.int16, 4: np.int32}[sw]).astype(np.float64)
+        if sw == 1:
+            x -= 128.0
+        x = x[: len(x) // ch * ch].reshape(-1, ch).mean(1)
+        win = max(1, int(sr * HOP))
+        k = len(x) // win
+        energies = [float(v) for v in np.sqrt((x[: k * win].reshape(k, win) ** 2).mean(1))]
+    except Exception:
+        energies = []
     try:
         import audioop
     except Exception:
-        log("  [align] audioop unavailable — can't do energy VAD.")
-        return []
-    HOP = 0.05  # 50 ms analysis windows
-    energies = []
+        audioop = None
+        if not energies:
+            log("  [align] couldn't read the vocal stem for energy VAD.")
+            return []
     try:
+        if energies or audioop is None:
+            raise StopIteration
         with contextlib.closing(wave.open(wav_path, "rb")) as wf:
             sr, sw, ch = wf.getframerate(), wf.getsampwidth(), wf.getnchannels()
             win = max(1, int(sr * HOP))
@@ -211,6 +227,8 @@ def vocal_phrase_onsets(wav_path, log=print):
                     energies.append(audioop.rms(frames, sw))
                 except Exception:
                     energies.append(0)
+    except StopIteration:
+        pass
     except Exception as e:
         log(f"  [align] energy VAD read failed: {e}")
         return []
@@ -310,6 +328,100 @@ def assign_lines_to_onsets(lines, onsets, log=print):
 
 
 # ───────────────────────────── whisper ────────────────────────────────────
+# ─────────────────────── forced alignment (primary) ───────────────────────
+# Lines the KNOWN lyric text up with the vocal stem, word by word, using
+# torchaudio's MMS_FA aligner (a multilingual wav2vec2 model) - lyric_fa.py,
+# run in the same external Python as demucs (torchaudio comes with demucs).
+# Tested against the official Rocksmith vocals of real songs: about 9 in 10
+# line starts land within 0.3 s (the phrase-onset method below: about 2 in
+# 100), and about 19 in 20 word starts. The first run downloads ~1.2 GB.
+
+# below this average letter confidence the text and the singing don't match
+# (correct lyrics scored 0.33-0.44 in testing, another song's lyrics 0.13)
+FA_MIN_SCORE = 0.2
+
+
+def _fa_script():
+    for d in (os.path.dirname(os.path.abspath(__file__)), getattr(sys, "_MEIPASS", None)):
+        if d and os.path.isfile(os.path.join(d, "lyric_fa.py")):
+            return os.path.join(d, "lyric_fa.py")
+    return None
+
+
+def forced_align_available():
+    return bool(_fa_script()) and _have("torchaudio")
+
+
+def forced_align_lines(stem, lines, work_dir, log=print):
+    """Align lyric lines to an isolated vocal stem (16-bit WAV). Returns
+    (pairs, entries) - pairs = [(line_start, line), ...] for the .lrc, entries =
+    [{"t", "text", "words": [[start, end] or None per word]}] - or None when it
+    can't run or the lyrics don't match the singing."""
+    py, script = real_python(), _fa_script()
+    lines = [l for l in lines if l.strip()]
+    if not py or not script or not lines or not (stem and os.path.isfile(stem)):
+        return None
+    os.makedirs(work_dir, exist_ok=True)
+    lp = os.path.join(work_dir, "fa_lines.json")
+    op = os.path.join(work_dir, "fa_result.json")
+    with open(lp, "w", encoding="utf-8") as f:
+        json.dump(lines, f)
+    # a run that bails out early must not leave last song's result behind
+    if os.path.isfile(op):
+        try:
+            os.remove(op)
+        except Exception:
+            pass
+    log("  [align] lining the lyrics up with the singing, word by word "
+        "(the first run downloads a ~1.2 GB alignment model)...")
+    try:
+        r = subprocess.run([py, script, stem, lp, op], capture_output=True, text=True,
+                           errors="replace", creationflags=CREATE_NO_WINDOW)
+    except Exception as e:
+        log(f"  [align] forced alignment couldn't start: {e}")
+        return None
+    if "@@FA_OK@@" not in (r.stdout or "") or not os.path.isfile(op):
+        log(f"  [align] forced alignment failed: {(r.stderr or '').strip()[-300:]}")
+        return None
+    with open(op, encoding="utf-8") as f:
+        res = json.load(f)["lines"]
+    if len(res) != len(lines):
+        return None
+    ts = [x.get("t") for x in res]
+    got = sum(t is not None for t in ts)
+    scores = [x["score"] for x in res if x.get("score") is not None]
+    mean = sum(scores) / len(scores) if scores else 0.0
+    if got < 0.7 * len(lines):
+        log(f"  [align] forced alignment: only {got}/{len(lines)} lines could be read "
+            "(non-Latin script?) - using the phrase-onset method instead.")
+        return None
+    if mean < FA_MIN_SCORE:
+        log(f"  [align] forced alignment: the lyrics don't seem to match the singing "
+            f"(confidence {mean:.2f}) - using the phrase-onset method instead.")
+        return None
+    # lines with no readable words: place them between their neighbours
+    known = [i for i, t in enumerate(ts) if t is not None]
+    for i, t in enumerate(ts):
+        if t is not None:
+            continue
+        prev = max([j for j in known if j < i], default=None)
+        nxt = min([j for j in known if j > i], default=None)
+        if prev is None:
+            ts[i] = max(0.0, ts[nxt] - 2.0 * (nxt - i))
+        elif nxt is None:
+            ts[i] = ts[prev] + 2.0 * (i - prev)
+        else:
+            ts[i] = ts[prev] + (ts[nxt] - ts[prev]) * (i - prev) / (nxt - prev)
+    for i in range(1, len(ts)):
+        if ts[i] <= ts[i - 1]:
+            ts[i] = ts[i - 1] + 0.05
+    pairs = [(round(t, 3), ln) for t, ln in zip(ts, lines)]
+    entries = [{"t": round(t, 3), "text": ln, "words": x.get("words") or [], "score": x.get("score")}
+               for t, ln, x in zip(ts, lines, res)]
+    log(f"  [align] forced alignment: {got}/{len(lines)} lines, confidence {mean:.2f}")
+    return pairs, entries
+
+
 def whisperx_available():
     return _have("whisperx")
 
@@ -355,7 +467,7 @@ def _transcribe_whisperx(wav_path, work_dir, log=print, language=None):
     ) % (lang,)
     try:
         r = subprocess.run([py, "-c", script, wav_path],
-                           capture_output=True, text=True,
+                           capture_output=True, text=True, errors="replace",
                            creationflags=CREATE_NO_WINDOW)
         return _parse_segs(r.stdout, log)
     except Exception as e:
@@ -395,7 +507,7 @@ def transcribe_faster_subprocess(wav_path, log=print, language="en", model="base
     ) % (model, model, language)
     try:
         r = subprocess.run([py, "-c", script, wav_path],
-                           capture_output=True, text=True,
+                           capture_output=True, text=True, errors="replace",
                            creationflags=CREATE_NO_WINDOW)
         return _parse_segs(r.stdout, log)
     except Exception as e:

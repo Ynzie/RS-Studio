@@ -1,6 +1,6 @@
 """Convert old Guitar Pro formats (.gp3/.gp4/.gp5/.gpx) to a GP7/8 .gp (gpif zip)
 that gp2rs can read, using PyGuitarPro."""
-import io, zipfile, html
+import zipfile, html
 
 _NV = {1:"Whole",2:"Half",4:"Quarter",8:"Eighth",16:"16th",32:"32nd",64:"64th",128:"128th"}
 
@@ -22,13 +22,14 @@ def convert_song(song, out_path):
 
     # build bars/voices/beats/notes
     for ti, tr in enumerate(song.tracks):
+        hopo_open = set()   # (voice, string) whose next note is hammered / pulled
         for mi in range(nmeasures):
             bid = bar_grid[(ti,mi)]
             meas = tr.measures[mi] if mi < len(tr.measures) else None
             vids=[]
             vlist = meas.voices if meas else []
             any_voice=False
-            for vc in vlist:
+            for vi, vc in enumerate(vlist):
                 if not vc.beats:
                     continue
                 any_voice=True
@@ -51,6 +52,11 @@ def convert_song(song, out_path):
                     # notes
                     nids=[]
                     nstrings=len(tr.strings)
+                    # tapping / slap / pop are beat-wide in .gp5
+                    _slap=getattr(getattr(be,"effect",None),"slapEffect",None)
+                    _slapn=getattr(_slap,"name","") if _slap is not None else ""
+                    _beat_vib=bool(getattr(getattr(be,"effect",None),"vibrato",False))
+                    _trem=False
                     for nt in (be.notes or []):
                         gpif_string = nstrings - nt.string  # 0 = lowest
                         props=['<Property name="String"><String>%d</String></Property>'%gpif_string,
@@ -59,8 +65,15 @@ def convert_song(song, out_path):
                         extra=""
                         if eff is not None:
                             if getattr(eff,"palmMute",False): props.append('<Property name="PalmMuted"><Enable/></Property>')
-                            if getattr(eff,"vibrato",False): props.append('<Property name="Vibrato"><Enable/></Property>')
-                            if getattr(eff,"hammer",False): props.append('<Property name="HopoDestination"><Enable/></Property>')
+                            if (vi,gpif_string) in hopo_open:
+                                props.append('<Property name="HopoDestination"><Enable/></Property>')
+                                hopo_open.discard((vi,gpif_string))
+                            if getattr(eff,"hammer",False):
+                                props.append('<Property name="HopoOrigin"><Enable/></Property>')
+                                hopo_open.add((vi,gpif_string))
+                            if getattr(eff,"vibrato",False) or _beat_vib: extra+='<Vibrato>Slight</Vibrato>'
+                            if _slapn=="tapping": props.append('<Property name="Tapped"><Enable/></Property>')
+                            if getattr(eff,"tremoloPicking",None) is not None: _trem=True
                             h=getattr(eff,"harmonic",None)
                             if h is not None and getattr(h,"type",0):
                                 ht="Natural" if h.__class__.__name__=="NaturalHarmonic" else "Pinch"
@@ -77,10 +90,24 @@ def convert_song(song, out_path):
                                 if flags: props.append('<Property name="Slide"><Flags>%d</Flags></Property>'%flags)
                             b_=getattr(eff,"bend",None)
                             if b_ is not None and getattr(b_,"points",None):
-                                pts=b_.points
-                                dest=max(p.value for p in pts)
-                                props.append('<Property name="Bended"><Enable/></Property>')
-                                props.append('<Property name="BendDestinationValue"><Float>%d</Float></Property>'%dest)
+                                # PyGuitarPro: position 0..12, value in quarter-tones
+                                # (4 = full step). gpif: offset 0..100, value 100 = full
+                                # step. The old code wrote the raw quarter-tone count
+                                # (e.g. 4) as the gpif value, which gp2rs read as
+                                # 0.08 semitones and rounded away - every bend from a
+                                # .gp3/.gp4/.gp5 was silently dropped.
+                                pts=sorted(b_.points, key=lambda q: q.position)
+                                if any(q.value for q in pts):
+                                    def _o(q): return q.position*100.0/12
+                                    def _v(q): return q.value*25.0
+                                    peak=max(q.value for q in pts)
+                                    pk=[q for q in pts if q.value==peak]
+                                    props.append('<Property name="Bended"><Enable/></Property>')
+                                    for nm,val in (("BendOriginOffset",_o(pts[0])),("BendOriginValue",_v(pts[0])),
+                                                   ("BendMiddleOffset1",_o(pk[0])),("BendMiddleOffset2",_o(pk[-1])),
+                                                   ("BendMiddleValue",_v(pk[0])),
+                                                   ("BendDestinationOffset",_o(pts[-1])),("BendDestinationValue",_v(pts[-1]))):
+                                        props.append('<Property name="%s"><Float>%g</Float></Property>'%(nm,val))
                             if getattr(eff,"accentuatedNote",False) or getattr(eff,"heavyAccentuatedNote",False):
                                 extra+='<Accent>8</Accent>'
                         nty=getattr(nt,"type",None)
@@ -90,7 +117,11 @@ def convert_song(song, out_path):
                         nidv=nid("note")
                         notes.append('<Note id="%d"><Properties>%s</Properties>%s%s</Note>'%(nidv,"".join(props),tie,extra))
                         nids.append(str(nidv))
-                    beats.append('<Beat id="%d"><Rhythm ref="%d"/><Notes>%s</Notes></Beat>'%(beid,rid," ".join(nids)))
+                    bprops=""
+                    if _slapn=="slapping": bprops='<Properties><Property name="Slapped"><Enable/></Property></Properties>'
+                    elif _slapn=="popping": bprops='<Properties><Property name="Popped"><Enable/></Property></Properties>'
+                    btrem='<Tremolo>1/8</Tremolo>' if _trem else ""
+                    beats.append('<Beat id="%d"><Rhythm ref="%d"/>%s<Notes>%s</Notes>%s</Beat>'%(beid,rid,btrem," ".join(nids),bprops))
                     beids.append(str(beid))
                 voices.append('<Voice id="%d"><Beats>%s</Beats></Voice>'%(vid," ".join(beids)))
             if not any_voice:
@@ -115,22 +146,56 @@ def convert_song(song, out_path):
     for ti, tr in enumerate(song.tracks):
         pitches=" ".join(str(s.value) for s in reversed(tr.strings))
         cap=getattr(tr,"capo",0) or 0
+        # the Guitar Pro instrument (e.g. 27 clean / 29 overdrive / 30 distortion
+        # guitar) - a hint for the automatic tone - and the drum channel
+        try:
+            prog = int(tr.channel.instrument)
+        except Exception:
+            prog = -1
+        midi = ('<GeneralMidi><Program>%d</Program></GeneralMidi>' % prog) if prog >= 0 else ''
+        if getattr(tr, "isPercussionTrack", False):
+            midi += '<MidiConnection><Channel>9</Channel></MidiConnection>'
         tracks_xml.append(
-            '<Track id="%d"><Name>%s</Name><Properties>'
+            '<Track id="%d"><Name>%s</Name>%s<Properties>'
             '<Property name="Tuning"><Pitches>%s</Pitches></Property>'
             '<Property name="CapoFret"><Fret>%d</Fret></Property>'
-            '</Properties></Track>'%(ti,_esc(tr.name or "Track %d"%ti),pitches,cap))
+            '</Properties></Track>'%(ti,_esc(tr.name or "Track %d"%ti),midi,pitches,cap))
 
-    # tempo
-    tempo=int(getattr(song,"tempo",120) or 120)
+    # tempo - a source .gp/.gp5 can carry MID-SONG tempo changes as a
+    # mixTableChange on individual beats (this is how pdf2gp records a
+    # ritardando/tempo bump it read off a printed tab, and how Guitar Pro
+    # itself stores any tempo automation). Previously this only ever wrote a
+    # single flat tempo at bar 0 using song.tempo, silently dropping every
+    # later tempo change - which threw off duration and lyric-sync timing
+    # for any song with more than one tempo. Now every change is walked and
+    # carried through as its own Automation entry, keyed to the bar it
+    # starts on.
+    tempo_changes = {}   # bar index -> bpm
+    for ti, tr in enumerate(song.tracks):
+        for mi in range(nmeasures):
+            meas = tr.measures[mi] if mi < len(tr.measures) else None
+            if meas is None:
+                continue
+            for vc in meas.voices:
+                for be in vc.beats:
+                    mtc = getattr(be.effect, "mixTableChange", None)
+                    if mtc is not None and getattr(mtc, "tempo", None) is not None:
+                        bpm = getattr(mtc.tempo, "value", None)
+                        if bpm:
+                            tempo_changes.setdefault(mi, bpm)
+    base_tempo = int(getattr(song, "tempo", 120) or 120)
+    tempo_changes.setdefault(0, base_tempo)
+    automations = "".join(
+        '<Automation><Type>Tempo</Type><Bar>%d</Bar><Position>0</Position>'
+        '<Value>%d 2</Value></Automation>' % (bar, int(bpm))
+        for bar, bpm in sorted(tempo_changes.items()))
     gpif=('<?xml version="1.0" encoding="UTF-8"?><GPIF>'
         '<Score><Title>%s</Title><Artist>%s</Artist><Album>%s</Album></Score>'
-        '<MasterTrack><Automations><Automation><Type>Tempo</Type><Bar>0</Bar>'
-        '<Position>0</Position><Value>%d 2</Value></Automation></Automations></MasterTrack>'
+        '<MasterTrack><Automations>%s</Automations></MasterTrack>'
         '<Tracks>%s</Tracks><MasterBars>%s</MasterBars><Bars>%s</Bars>'
         '<Voices>%s</Voices><Beats>%s</Beats><Notes>%s</Notes><Rhythms>%s</Rhythms>'
         '</GPIF>'%(_esc(song.title),_esc(song.artist),_esc(getattr(song,"album","") or ""),
-                  tempo,"".join(tracks_xml),"".join(masterbars),"".join(bars),
+                  automations,"".join(tracks_xml),"".join(masterbars),"".join(bars),
                   "".join(voices),"".join(beats),"".join(notes),"".join(rhythms)))
 
     with zipfile.ZipFile(out_path,"w",zipfile.ZIP_DEFLATED) as z:
