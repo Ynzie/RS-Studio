@@ -220,10 +220,21 @@ def find_rests(img, bw, lines, note_xs, barlines=None):
     comps, lab = staffdet.glyph_components(nol, lines, pad=2)
     # keep unassigned mid-size comps, merge vertically stacked pieces
     cand = []
+    blocks = []
     for c in comps:
         if c['x'] < 45 or c['x'] > w - 25:       # clef / edge zones
             continue
         if any(abs(c['cx'] - nx) < 7 for nx in note_xs):
+            continue
+        # half / whole rest: a solid little block on (or hanging from) a line
+        if (0.6 * sp <= c['w'] <= 1.3 * sp and 0.25 * sp <= c['h'] <= 0.6 * sp
+                and c['area'] >= 0.85 * c['w'] * c['h']):
+            cy = c['y'] + c['h'] / 2.0
+            ln = min(lines, key=lambda L: abs(L - cy))
+            kind = 'h' if cy <= ln + 0.5 else 'w'
+            dot = any(2 <= d['w'] <= 5 and 2 <= d['h'] <= 5 and
+                      0 < d['x'] - (c['x'] + c['w']) < 14 and abs(d['cy'] - cy) < sp for d in comps)
+            blocks.append({'x': c['x'] + c['w'] / 2.0, 'kind': kind, 'dot': dot})
             continue
         if c['w'] > 12 or c['h'] > 2.5 * sp or c['area'] < 8:
             continue
@@ -258,4 +269,6 @@ def find_rests(img, bw, lines, note_xs, barlines=None):
                       0 < c['x'] - (m['x'] + m['w']) < 14 and
                       abs(c['cy'] - m['cy']) < sp for c in comps)
             rests.append({'x': m['cx'], 'kind': kind, 'dot': dot})
+    rests += blocks
+    rests.sort(key=lambda r: r['x'])
     return rests

@@ -8,6 +8,7 @@ Features cinematic embedded video previews, zero-click auto-fetching,
 and 100% automated dependency management.
 """
 import json
+import numpy as np
 import math
 import os
 import random
@@ -35,6 +36,14 @@ try:
     import tone_designer
 except Exception:
     tone_designer = None
+try:
+    import notecheck  # the tab against the recording (bass / guitar stems)
+except Exception:
+    notecheck = None
+try:
+    import chart_editor  # Chart Editor page: sections + automatic fixes
+except Exception:
+    chart_editor = None
 try:
     import glass_ui  # ClipVault-style glossy buttons + seamless title bar
     glass_ui.palette = lambda: COL
@@ -423,7 +432,40 @@ def fallback_preset(track_name, is_bass):
     return p if p in TONE_PRESETS and not p.startswith("Bass") else "Distortion - JCM800"
 
 
-def plan_auto_tones(gp, specs, args, audio_path, log=print):
+def _clean_dirty_spans(secs, grit, pad, family):
+    """Sections where the guitars' sound is plainly the other kind from the
+    part's main tone: (alt family, [(start, end or None)] in chart time), or
+    (None, []). secs: [(name, chart time)]; grit: notecheck.guitar_grit."""
+    rows = []
+    for k, (nm, t) in enumerate(secs):
+        if k + 1 >= len(secs):
+            break
+        r = None if nm in ("noguitar", "solo") else grit(t - pad, secs[k + 1][1] - pad)
+        rows.append((nm, t, secs[k + 1][1], r))
+    vals = [r for _n, _a, _b, r in rows if r]
+    if len(vals) < 4:
+        return None, []
+    lv = float(np.median([v[0] for v in vals]))
+    gr = float(np.median([v[1] for v in vals]))
+    dirty_main = family not in ("clean", "acoustic")
+    spans, total, song = [], 0.0, 0.0
+    for nm, a, b, r in rows:
+        song += b - a
+        if not r or r[0] < lv - 10.0:
+            continue
+        # 14 dB: the same distorted tone moves about 10 dB between sections
+        if (r[1] <= gr - 14.0) if dirty_main else (r[1] >= gr + 14.0):
+            if spans and abs(spans[-1][1] - a) < 1e-3:
+                spans[-1][1] = b
+            else:
+                spans.append([a, b])
+            total += b - a
+    if total < 8.0 or total > 0.6 * song:
+        return None, []
+    return ("clean" if dirty_main else "distortion"), [(a, b) for a, b in spans]
+
+
+def plan_auto_tones(gp, specs, args, audio_path, log=print, pad=0.0, guitar_stem=None):
     """specs: [{"index", "arr"}] for every track going into the build. Writes
     each guitar part's chart once (to see how it's played and where its solos
     are), measures the recording and lets tonematch choose. Returns
@@ -435,7 +477,7 @@ def plan_auto_tones(gp, specs, args, audio_path, log=print):
     if not ff:
         return {}
     import tabfeat
-    parts, spans = [], {}
+    parts, spans, secs_by = [], {}, {}
     for sp in specs:
         ti, arr = sp["index"], sp["arr"]
         is_bass = ARR_KIND.get(arr) == "bass"
@@ -470,6 +512,7 @@ def plan_auto_tones(gp, specs, args, audio_path, log=print):
                 else:
                     i += 1
             spans[ti] = sol
+            secs_by[ti] = secs
             p["has_solo"] = bool(sol) and part == "lead"
         parts.append(p)
     song_vec = tonematch.song_features(audio_path, ff)
@@ -478,6 +521,20 @@ def plan_auto_tones(gp, specs, args, audio_path, log=print):
         if p["id"] in res:
             res[p["id"]]["solo_spans"] = spans.get(p["id"], []) if res[p["id"]].get("solo") else []
             res[p["id"]]["hinted"] = bool(p.get("hint"))
+    # where the guitars' sound itself changes (clean verse / distorted chorus):
+    # heard in the split recording, section by section
+    if guitar_stem and notecheck is not None:
+        try:
+            _grit = notecheck.guitar_grit(guitar_stem)
+            for p in parts:
+                c = res.get(p["id"])
+                if not c or p["part"] == "bass" or not c.get("alts"):
+                    continue
+                fam2, sp2 = _clean_dirty_spans(secs_by.get(p["id"], []), _grit, pad, c["family"])
+                if fam2 and fam2 in c["alts"]:
+                    c["alt"], c["alt_family"], c["alt_spans"] = c["alts"][fam2], fam2, sp2
+        except Exception as _ge:
+            log(f"  [tone] couldn't listen for clean/distorted changes: {_ge}")
     return res
 
 
@@ -597,25 +654,6 @@ def get_gp_content_duration(gp_path):
         return None
 
 
-def _find_slopsmith_exe():
-    """Best-effort search for the Slopsmith Desktop app executable on Windows."""
-    bases = [os.environ.get("LOCALAPPDATA", ""), os.environ.get("ProgramFiles", ""),
-             os.environ.get("ProgramFiles(x86)", "")]
-    subpaths = [
-        r"Programs\slopsmith-desktop\Slopsmith.exe",
-        r"Programs\Slopsmith\Slopsmith.exe",
-        r"slopsmith-desktop\Slopsmith.exe",
-        r"Slopsmith\Slopsmith.exe",
-        r"Slopsmith Desktop\Slopsmith.exe",
-        r"Slopsmith\Slopsmith Desktop.exe",
-    ]
-    for base in filter(None, bases):
-        for sub in subpaths:
-            p = os.path.join(base, sub)
-            if os.path.isfile(p):
-                return p
-    return _find_exe("Slopsmith") or _find_exe("slopsmith-desktop")
-
 # ────────────────────────────────────────────────────────────────────────────
 
 def _find_previous_release(o, log=print):
@@ -657,6 +695,48 @@ def _find_previous_release(o, log=print):
                     data["_path"] = pth
                     best = (rank, data)
     return best[1] if best else None
+
+
+def _next_version(prev, want):
+    """The version for a rebuild of a song that was already built as `prev`:
+    one step up (1.3 -> 1.4), unless `want` is already higher than `prev`."""
+    def key(v):
+        m = re.fullmatch(r"\s*v?(\d+)(?:\.(\d+))?\s*", str(v or ""), re.I)
+        return (int(m.group(1)), int(m.group(2) or 0)) if m else None
+    kp, kw = key(prev), key(want)
+    if kp is None:
+        return want
+    if kw is not None and kw > kp:
+        return want
+    return f"{kp[0]}.{kp[1] + 1}"
+
+
+def _remove_old_versions(o, dirs, log=print):
+    """Delete this song's .psarc files of any other version from `dirs`, so
+    only the version just built is left ("Artist - Title - 1.3_p.psarc")."""
+    def _san(s_): return re.sub(r'[\\/:*?"<>|]', "", str(s_)).strip()
+    head = f"{_san(o.artist)} - {_san(o.title)} - ".lower()
+    keep = str(getattr(o, "version", "") or "")
+    gone, seen = [], set()
+    for d in dirs:
+        if not d or not os.path.isdir(d) or os.path.abspath(d).lower() in seen:
+            continue
+        seen.add(os.path.abspath(d).lower())
+        for fn in os.listdir(d):
+            low = fn.lower()
+            if not low.startswith(head):
+                continue
+            m = re.fullmatch(r"(\d+(?:\.\d+)?)_[pm]\.psarc", low[len(head):])
+            if not m or m.group(1) == keep:
+                continue
+            try:
+                os.remove(os.path.join(d, fn))
+                gone.append(fn)
+            except Exception as e_:
+                log(f"  [update] couldn't delete the old {fn}: {e_}")
+    if gone:
+        log(f"  [update] deleted the previous version: {', '.join(sorted(gone))}")
+    return gone
 
 
 def _reuse_release_ids(project, prev, log=print):
@@ -1156,105 +1236,10 @@ def _try_rsddc_build(o, project, proj_path, proj_dir, key, audio_path, audio_rel
     return ok
 
 
-def build_project(o, log=print):
-    gp = gp2rs.GPSong(o.gp_path)
-    # A recording a half step (or more) away from how the tab is written:
-    # every string is retuned by that much, frets stay the same.
-    gp.tuning_shift = int(getattr(o, "tune_shift", 0) or 0)
-    if gp.tuning_shift:
-        log(f"  [tuning] strings shifted {gp.tuning_shift:+d} semitone(s) to match the recording")
-    # CustomsForge posting guidelines (cf_check.py)
-    _cf_feat, _cf_official = "", None
-    try:
-        import cf_check
-        _v = cf_check.clean_version(getattr(o, "version", "1.0"))
-        if _v is None:
-            log(f"  [cf] ⚠ version '{getattr(o, 'version', '')}' isn't numbers with one period "
-                "(like 1.0 or 2.1) - using 1.0")
-            _v = "1.0"
-        o.version = _v
-        _t2, _rm, _cf_feat = cf_check.clean_title(o.title)
-        if _rm and _t2:
-            log(f"  [cf] title '{o.title}' -> '{_t2}' (CustomsForge: no {', '.join(_rm)} in the title"
-                + (f"; '{_cf_feat}' goes in the Features field" if _cf_feat else "") + ")")
-            o.title = _t2
-        _cf_official = cf_check.official_match(o.artist, o.title)
-        if _cf_official:
-            log(f"  [cf] ⚠ '{_cf_official[0]} - {_cf_official[1]}' is an official Rocksmith song "
-                f"({_cf_official[2]}). CustomsForge doesn't allow CDLC of official songs - fine for "
-                "your own use, but don't upload it.")
-    except Exception as _cfe:
-        log(f"  [cf] checks skipped: {_cfe}")
-    key = make_dlc_key(o.artist, o.title, getattr(o, "charter", ""))
-    # An update of a song you already released keeps that release's DLC key
-    # (and, below, its arrangement IDs): it then replaces the old one in game.
-    _prev_release = None
-    try:
-        _prev_release = _find_previous_release(o, log)
-        if _prev_release:
-            log(f"  [update] earlier release found: {os.path.basename(_prev_release['_path'])} "
-                f"(version {_prev_release.get('Version') or '?'}) - keeping its DLC key "
-                f"{_prev_release['DLCKey']} so version {getattr(o, 'version', '1.0')} replaces it in game")
-            key = _prev_release["DLCKey"]
-            _pv = lambda v: (v or {}).get("Value", "") if isinstance(v, dict) else (v or "")
-            _pa, _pt = _pv(_prev_release.get("ArtistName")), _pv(_prev_release.get("Title"))
-            if (_pa, _pt) != (o.artist, o.title):
-                log(f"  [update] ⚠ the earlier release says '{_pa} - {_pt}', this build '{o.artist} - "
-                    f"{o.title}' - keep the spelling the same as your CustomsForge entry")
-    except Exception as _pe:
-        log(f"  [update] earlier-release check skipped: {_pe}")
-    _folder = getattr(o, "song_folder", "") or key
-    proj_dir = os.path.join(o.out_dir, _folder)
-    os.makedirs(proj_dir, exist_ok=True)
-    log(f"Building Project: {proj_dir}")
-    result = {"proj_dir": proj_dir, "psarc": None, "packer_failed": False, "packer_output": ""}
-    # CustomsForge timing standard: the first beat on the 10 s mark, empty
-    # count-in measures before the music (2 by default), ~2 s of silence after.
-    # The NOTE OFFSET field is where bar 1 falls in the ORIGINAL audio (what the
-    # Sync page lines up), so the silence put in front of the audio is
-    # whatever makes bar 1 land right after those count-in measures:
-    #   _pad        silence added before the audio
-    #   _chart_lead bar 1 in the padded audio (= _pad + offset)
-    # Anything timed against the original audio (.lrc from lrclib / AI
-    # timestamps / the Sync page, tone-change times) is shifted by _pad;
-    # anything timed from the tab (notes, embedded lyrics) starts at _chart_lead.
-    _offset = float(getattr(o, "leadin", 0) or 0)
-    bpm_scale = float(getattr(o, "bpm_factor", 1.0) or 1.0)
-    _pad, _chart_lead, _count_in = gp2rs.count_in_layout(
-        gp, _offset, bpm_scale, lead=LEAD_SILENCE, min_measures=COUNT_IN_MEASURES)
-    log(f"  [timing] first beat at {LEAD_SILENCE:.0f}s, {_count_in} empty count-in "
-        f"measures, bar 1 at {_chart_lead:.2f}s ({_pad:.2f}s of silence added before the audio)")
-    if o.audio_path:
-        check_audio_quality(o.audio_path, log)
-        if (getattr(o, "audio_url", "") or "").strip():
-            log("  [audio] Note: this audio came from a YouTube/web rip. For a CustomsForge "
-                "upload the charting standards ask for official audio (band site / Bandcamp).")
-    audio_path = ensure_wav(o.audio_path, proj_dir, log, leadin=_pad, tail=TAIL_SILENCE) if o.audio_path else None
-
-    # Auto volume (DLC Builder parity): measure the ORIGINAL audio's loudness and
-    # set the Rocksmith volume to match ODLC, unless the user disabled it.
-    _vol = float(o.volume)
-    if getattr(o, "auto_volume", True) and o.audio_path:
-        _av = _auto_volume(o.audio_path, log)
-        if _av is not None:
-            _vol = _av
-
-    # Compare chart length to audio length using only bars that actually contain
-    # notes (get_gp_content_duration ignores trailing empty bars).
-    if o.audio_path and os.path.exists(o.audio_path):
-        gp_dur  = get_gp_content_duration(o.gp_path)
-        aud_dur = get_wav_duration(o.audio_path)
-        if gp_dur and aud_dur and aud_dur > 1.0:
-            _scale_note = f"BPM scale x{bpm_scale:.3f} applied" if bpm_scale != 1.0 else "no BPM scaling applied"
-            log(f"  [sync] GP content={gp_dur:.1f}s  Audio={aud_dur:.1f}s  ({_scale_note})")
-
-    arrangements, tones, used = [], [], set()
-    # SongLength must match the audio the game plays - the PADDED file. (It used
-    # to read the original file's length, ~12 s short, so the end of the song
-    # was cut off in game whenever the tab ended before the recording did.)
-    _audio_dur_for_xml = None
-    if audio_path and os.path.exists(audio_path):
-        _audio_dur_for_xml = get_wav_duration(audio_path)
+def _chart_vocals(o, gp, _chart_lead, _pad, bpm_scale, log=print):
+    """The song's lyrics as Rocksmith vocals XML (or None) and their plain
+    text - shared by the build and the Chart Editor, so both see the same
+    lyric lines when sections are named."""
     _vxml = None
     _voc_source_text = None     # plain lyric text, for custom-font detection
     # Prefer lyrics EMBEDDED in the .gp — Official tabs carry them already timed
@@ -1320,6 +1305,446 @@ def build_project(o, log=print):
         except Exception:
             _voc_source_text = None
 
+    # CustomsForge lyric form, whatever the lyrics came from: capital at the
+    # start of each line, no punctuation, words split into syllables, short lines
+    if _vxml:
+        try:
+            _vxml = gp2rs.vocals_to_standard(_vxml)
+        except Exception as _le:
+            log(f"  [vocals] couldn't tidy the lyrics ({_le}) - using them as they are.")
+    return _vxml, _voc_source_text
+
+
+def _notecheck_dir():
+    d = os.path.join(os.path.dirname(_config_path()), "notecheck")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _note_tracks(gp, o):
+    """The parts being built, as the note check wants them."""
+    out = []
+    for t in o.tracks:
+        if not t["include"] or t["arr"] == "Skip":
+            continue
+        out.append({"index": t["index"], "label": t["arr"],
+                    "kind": "bass" if gp.track_kind(t["index"]) == "bass" else "guitar",
+                    "strings": 4 if ARR_KIND.get(t["arr"]) == "bass" else 6})
+    return out
+
+
+_NOTE_LOCK = threading.Lock()
+TEMPO_VERSION = 1
+
+
+def _tab_gaps(o, gp, bar1, bpm, log):
+    """patch_gaps_v1: tell where the recording plays but the tab rests (the
+    tab is missing a part there - worth finding a fuller tab)."""
+    if notecheck is None or not getattr(o, "audio_path", ""):
+        return
+    stems = notecheck.stems_ready(o.audio_path, _notecheck_dir())
+    if not stems:
+        return
+    tracks = _note_tracks(gp, o)
+    gaps = notecheck.played_rests(gp, tracks, stems, bar1, bpm)
+    for kind, runs in gaps.items():
+        if not runs:
+            continue
+        nbar = sum(b - a + 1 for a, b, _s, _e in runs)
+        where = ", ".join((f"bar {a}" if a == b else f"bars {a}-{b}") +
+                          f" ({int(s0) // 60}:{int(s0) % 60:02d})" for a, b, s0, _e in runs[:8])
+        more = f" and {len(runs) - 8} more" if len(runs) > 8 else ""
+        word = "guitar" if kind == "guitar" else "bass"
+        log(f"  [tab] ⚠ the recording has {word} in {nbar} bar(s) where every {word} part of the tab "
+            f"rests: {where}{more}. The tab is probably missing a part there - a fuller tab would chart it.")
+    # patch_tabq_v1: is each part of this tab what the recording plays?
+    try:
+        for q in notecheck.tab_quality(gp, tracks, stems, bar1, bpm):
+            pct = int(round(q["heard"] * 100))
+            word = "bass" if q["kind"] == "bass" else "guitar"
+            if q["verdict"] == "good":
+                log(f"  [tab] ✓ {q['label']}: {pct}% of its notes are heard in the recording's {word} - a good match.")
+            elif q["verdict"] == "key":
+                d = q["best_shift"]
+                log(f"  [tab] ⚠ {q['label']}: only {pct}% of its notes are heard in the recording's {word}, but "
+                    f"{int(round(q['best'] * 100))}% would be {abs(d)} semitone(s) {'higher' if d > 0 else 'lower'}. "
+                    f"The tab looks written in a different key or tuning than the recording (a capo, or a "
+                    f"different version of the song).")
+            elif q["verdict"] == "bad":
+                log(f"  [tab] ⚠ {q['label']}: only {pct}% of its notes are heard in the recording's {word} - about "
+                    f"what a random tab would get. This part isn't what the {word} plays on this recording "
+                    f"(a different arrangement, or a bad tab). Look for a better tab for it.")
+            else:
+                log(f"  [tab] ? {q['label']}: {pct}% of its notes are heard in the recording's {word} - "
+                    f"not a clear match. Worth a listen against the tab before trusting it.")
+    except Exception as _qe:
+        log(f"  [tab] quality check skipped: {_qe}")
+
+
+FILL_PARTNER = {"Lead": "Rhythm", "Bonus Lead": "Bonus Rhythm"}
+
+
+def _fill_source(o, trk, gp):
+    """patch_fill_v1: the track whose notes fill the bars where this Lead part
+    rests - the Rhythm part (Bonus Lead: the Bonus Rhythm part), when it's in
+    the build and a guitar track (gp2rs also wants the same tuning and capo).
+    None when switched off (o.fill_lead_rests = False)."""
+    if getattr(o, "fill_lead_rests", True) is False:
+        return None
+    want = FILL_PARTNER.get(trk.get("arr"))
+    if not want:
+        return None
+    # patch_fill2_v1: every rhythm guitar in the build can fill, best first -
+    # the one that sounds like this lead (driven / clean), then its partner
+    def _driven(i):
+        try:
+            return int(gp.tracks[i].findtext("GeneralMidi/Program") or 29) >= 29
+        except Exception:
+            return True
+    mine = _driven(trk["index"])
+    cands = []
+    for t in getattr(o, "tracks", None) or []:
+        if t.get("include") and t.get("arr") in ("Rhythm", "Bonus Rhythm") and t["index"] != trk["index"] \
+                and gp.track_kind(t["index"]) == "guitar":
+            cands.append((0 if _driven(t["index"]) == mine else 1, 0 if t.get("arr") == want else 1, t["index"]))
+    if not cands:
+        return None
+    return [c[2] for c in sorted(cands)]
+
+
+def recording_timing(o, gp, log=print, run=True):
+    """patch_follow_v1: for a song not recorded to a click, where each bar of
+    the tab starts in the recording (autosync.follow_tempo) - sets gp.warp and
+    returns bar 1's time in the original audio, the build's new note offset.
+    None (and gp keeps the steady tempo) when the steady line-up fits as well,
+    when it's switched off (o.follow_tempo = False), or with no audio. Saved
+    per audio + tab + line-up next to the note check's results; with
+    run=False only a saved result is used."""
+    if notecheck is None or getattr(o, "follow_tempo", True) is False:
+        return None
+    ap = getattr(o, "audio_path", "") or ""
+    if not ap or not os.path.isfile(ap) or not os.path.isfile(o.gp_path):
+        return None
+    leadin = float(getattr(o, "leadin", 0) or 0)
+    bpm = float(getattr(o, "bpm_factor", 1.0) or 1.0)
+    idx = sorted({t["index"] for t in _note_tracks(gp, o)})
+    if not idx:
+        return None
+    d = _notecheck_dir()
+    p = os.path.join(d, "tempo_" + notecheck.audio_key(ap) + ".json")
+    stamp = [TEMPO_VERSION, notecheck.tab_key(o.gp_path), round(leadin, 3), round(bpm, 5), idx]
+    got = None
+    try:
+        with open(p, encoding="utf-8") as f:
+            saved = json.load(f)
+        if saved.get("stamp") == stamp:
+            got = saved
+    except Exception:
+        got = None
+    if got is None:
+        if not run:
+            return None
+        import autosync
+        with _NOTE_LOCK:
+            stems = notecheck.ensure_stems(ap, d, _find_exe("ffmpeg"), log)
+            if not stems or not stems.get("guitar") or not stems.get("bass"):
+                return None
+            r = autosync.follow_tempo([stems["guitar"], stems["bass"]], gp, idx, leadin, bpm,
+                                      _find_exe("ffmpeg"), log=log)
+        got = {"stamp": stamp, "bar1": r[0] if r else None, "warp": r[1] if r else None}
+        try:
+            os.makedirs(d, exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(got, f)
+        except Exception as _e:
+            log(f"  [sync] couldn't save the bar timing: {_e}")
+        if r:
+            _w = r[1]
+            _moves = [abs((r[0] + _w[i]) - (leadin + bt[0])) for i, bt in
+                      enumerate(_steady_bars(gp, bpm))]
+            log(f"  [sync] ✓ the band speeds up and slows down - every bar is placed where it's "
+                f"played (up to {max(_moves):.2f}s from a steady tempo). Bar 1 at {r[0]:.3f}s.")
+        else:
+            log("  [sync] steady tempo - the line-up fits the whole song.")
+    if not got.get("warp") or len(got["warp"]) != len(gp.masterbars) + 1:
+        return None
+    gp.warp = list(got["warp"])
+    return float(got["bar1"])
+
+
+def _steady_bars(gp, bpm):
+    w = gp.warp
+    gp.warp = None
+    try:
+        return gp.bar_times(0.0, bpm_scale=bpm)[0]
+    finally:
+        gp.warp = w
+
+
+def note_check(o, log=print, gp=None, run=True):
+    """What the recording says about the tab's notes: {track index: [fix]}.
+    Saved per audio file + tab + line-up, so only the first time for a song
+    takes minutes (the recording is split into instruments). With run=False
+    only a saved result is returned (None when there is none). {} when the
+    check can't run (no audio, or the listening engine isn't set up)."""
+    if notecheck is None:
+        return {} if run else None
+    ap = getattr(o, "audio_path", "") or ""
+    if not ap or not os.path.isfile(ap) or not os.path.isfile(o.gp_path):
+        return {} if run else None
+    if gp is None:
+        gp = gp2rs.GPSong(o.gp_path)
+        gp.tuning_shift = int(getattr(o, "tune_shift", 0) or 0)
+    tracks = _note_tracks(gp, o)
+    leadin = float(getattr(o, "leadin", 0) or 0)
+    bpm = float(getattr(o, "bpm_factor", 1.0) or 1.0)
+    d = _notecheck_dir()
+    # listen where each bar is really played (a song without a click track)
+    _extra = None
+    try:
+        _b1 = recording_timing(o, gp, log, run=run)
+    except Exception as _te:
+        _b1 = None
+        log(f"  [sync] following the tempo skipped: {_te}")
+    if _b1 is not None:
+        leadin = _b1
+        _extra = round(sum(gp.warp), 3)
+    got = notecheck.cached_check(d, ap, o.gp_path, tracks, leadin, bpm, _extra)
+    if got is not None or not run:
+        return got
+    with _NOTE_LOCK:                       # one separation at a time
+        got = notecheck.cached_check(d, ap, o.gp_path, tracks, leadin, bpm, _extra)
+        if got is not None:
+            return got
+        stems = notecheck.ensure_stems(ap, d, _find_exe("ffmpeg"), log)
+        if not stems:
+            return {}
+        log("  [notes] Comparing the tab with the recording…")
+        fixes = notecheck.check_song(gp, tracks, stems, leadin, bpm, log)
+        try:
+            notecheck.save_check(d, ap, o.gp_path, tracks, leadin, bpm, fixes, _extra)
+        except Exception as _e:
+            log(f"  [notes] couldn't save the result: {_e}")
+        _n, _s = notecheck.summary(fixes)
+        log(f"  [notes] ✓ {_n} change(s) from the recording" + (f", {_s} more suggestion(s)" if _s else "")
+            + " - listed on the Editor page.")
+        return fixes
+
+
+def _sections_from_audio(o, _pad, lyric_lines, log=None):
+    """For a tab with no section markers: where the singing is (when there are
+    no timed lyrics) and how loud each stretch is, from the split recording -
+    so the automatic sections can be told apart as verse / chorus. Returns
+    (lyric_lines, loud function in chart time or None)."""
+    if notecheck is None:
+        return lyric_lines, None
+    ap = getattr(o, "audio_path", "") or ""
+    try:
+        stems = notecheck.stems_ready(ap, _notecheck_dir()) if ap and os.path.isfile(ap) else None
+        if not stems:
+            return lyric_lines, None
+        if not lyric_lines:
+            lyric_lines = [(a + _pad, b + _pad, "") for a, b in notecheck.vocal_spans(stems["vocals"])]
+            if lyric_lines and log:
+                log("  [sections] no timed lyrics - using where the singing is in the recording to tell "
+                    "verses from choruses.")
+        _lv = notecheck.loudness(stems["guitar"])
+        return lyric_lines, (lambda t0, t1: _lv(t0 - _pad, t1 - _pad))
+    except Exception as _e:
+        if log:
+            log(f"  [sections] couldn't use the recording for section names: {_e}")
+        return lyric_lines, None
+
+
+def chart_review(o, log=None):
+    """What the Chart Editor shows for the loaded tab: the song's sections
+    (as the build would make them) and the automatic fixes for every part.
+    {"sections": [(bar, time, name)], "bars", "bar_starts", "by_hand",
+     "markers", "fixes": [{"id", "part", "bar", "time", "text", "on"}]}"""
+    _log = log or (lambda *_a, **_k: None)
+    gp = gp2rs.GPSong(o.gp_path)
+    gp.tuning_shift = int(getattr(o, "tune_shift", 0) or 0)
+    bpm_scale = float(getattr(o, "bpm_factor", 1.0) or 1.0)
+    try:
+        _b1 = recording_timing(o, gp, _log, run=False)
+    except Exception:
+        _b1 = None
+    _pad, _chart_lead, _count_in = gp2rs.count_in_layout(
+        gp, _b1 if _b1 is not None else float(getattr(o, "leadin", 0) or 0), bpm_scale,
+        lead=LEAD_SILENCE, min_measures=COUNT_IN_MEASURES)
+    try:
+        _vxml, _txt = _chart_vocals(o, gp, _chart_lead, _pad, bpm_scale, lambda *_a, **_k: None)
+    except Exception:
+        _vxml = None
+    _lines = gp2rs.vocals_lines(_vxml) if _vxml else []
+    _lines, _loud = _sections_from_audio(o, _pad, _lines)
+    out = {"sections": [], "fixes": [], "bars": 0, "bar_starts": [], "by_hand": False, "markers": 0,
+           "pad": float(_pad or 0.0)}      # chart time - pad = time in the audio file
+    try:
+        _nf = note_check(o, _log, gp, run=False)
+    except Exception:
+        _nf = None
+    out["notes"] = "done" if _nf is not None else "none"
+    tracks = [t for t in o.tracks if t["include"] and t["arr"] != "Skip"]
+    # the lead part first: its sections are the ones listed
+    tracks.sort(key=lambda t: (ARR_KIND.get(t["arr"]) == "bass", ARR_BONUS_BASE.get(t["arr"], t["arr"]) != "Lead"))
+    for k, trk in enumerate(tracks):
+        arr = trk["arr"]
+        is_bass = ARR_KIND.get(arr) == "bass"
+        args = SimpleNamespace(arr=ARR_BONUS_BASE.get(arr, arr), leadin=_chart_lead, title="", artist="",
+                               album="", year="", bpm_scale=bpm_scale, audio_duration=None,
+                               count_in=_count_in, cent_offset=0.0, lyric_lines=_lines,
+                               erb=(not is_bass) and gp.track_kind(trk["index"]) == "bass",
+                               fhp_power_chords=getattr(o, "fhp_power_chords", ""),
+                               section_overrides=getattr(o, "section_overrides", None),
+                               fixes_off=getattr(o, "fixes_off", None),
+                               fixes_on=getattr(o, "fixes_on", None), note_fixes=_nf or {},
+                               section_loud=_loud, _review={})
+        args.fill_from = _fill_source(o, trk, gp)
+        try:
+            gp2rs.make_arrangement(gp, trk["index"], args)
+        except Exception as _e:
+            _log(f"  [editor] couldn't read {arr}: {_e}")
+            continue
+        rev = args._review
+        if not out["sections"] and rev.get("sections"):
+            for _k2 in ("sections", "bars", "bar_starts", "by_hand", "markers"):
+                out[_k2] = rev.get(_k2, out[_k2])
+        elif rev.get("sections"):
+            # a section the lead sits out takes its name from a part that plays it
+            _nm = {b: n for b, _t, n in rev["sections"] if n != "noguitar"}
+            out["sections"] = [(b, t, (_nm.get(b, n) if n == "noguitar" else n)) for b, t, n in out["sections"]]
+        for f in rev.get("fixes", []):
+            out["fixes"].append(dict(f, part=arr))
+    return out
+
+
+def build_project(o, log=print):
+    # keep every line of this build, to save as build_log.txt with the chart
+    _log_outer, _log_lines = log, []
+
+    def log(msg="", *a, **k):
+        try:
+            _log_lines.append(str(msg))
+        except Exception:
+            pass
+        return _log_outer(msg, *a, **k)
+    gp = gp2rs.GPSong(o.gp_path)
+    # A recording a half step (or more) away from how the tab is written:
+    # every string is retuned by that much, frets stay the same.
+    gp.tuning_shift = int(getattr(o, "tune_shift", 0) or 0)
+    if gp.tuning_shift:
+        log(f"  [tuning] strings shifted {gp.tuning_shift:+d} semitone(s) to match the recording")
+    # CustomsForge posting guidelines (cf_check.py)
+    _cf_feat, _cf_official = "", None
+    try:
+        import cf_check
+        _v = cf_check.clean_version(getattr(o, "version", "1.0"))
+        if _v is None:
+            log(f"  [cf] ⚠ version '{getattr(o, 'version', '')}' isn't numbers with one period "
+                "(like 1.0 or 2.1) - using 1.0")
+            _v = "1.0"
+        o.version = _v
+        _t2, _rm, _cf_feat = cf_check.clean_title(o.title)
+        if _rm and _t2:
+            log(f"  [cf] title '{o.title}' -> '{_t2}' (CustomsForge: no {', '.join(_rm)} in the title"
+                + (f"; '{_cf_feat}' goes in the Features field" if _cf_feat else "") + ")")
+            o.title = _t2
+        _cf_official = cf_check.official_match(o.artist, o.title)
+        if _cf_official:
+            log(f"  [cf] ⚠ '{_cf_official[0]} - {_cf_official[1]}' is an official Rocksmith song "
+                f"({_cf_official[2]}). CustomsForge doesn't allow CDLC of official songs - fine for "
+                "your own use, but don't upload it.")
+    except Exception as _cfe:
+        log(f"  [cf] checks skipped: {_cfe}")
+    key = make_dlc_key(o.artist, o.title, getattr(o, "charter", ""))
+    # An update of a song you already released keeps that release's DLC key
+    # (and, below, its arrangement IDs): it then replaces the old one in game.
+    _prev_release = None
+    try:
+        _prev_release = _find_previous_release(o, log)
+        if _prev_release:
+            _pver = str(_prev_release.get("Version") or "").strip()
+            _nver = _next_version(_pver, getattr(o, "version", "1.0"))
+            if _nver != getattr(o, "version", "1.0"):
+                log(f"  [update] this song was already built as version {_pver}: "
+                    f"this build is version {_nver}")
+                o.version = _nver
+            log(f"  [update] earlier release found: {os.path.basename(_prev_release['_path'])} "
+                f"(version {_prev_release.get('Version') or '?'}) - keeping its DLC key "
+                f"{_prev_release['DLCKey']} so version {getattr(o, 'version', '1.0')} replaces it in game")
+            key = _prev_release["DLCKey"]
+            _pv = lambda v: (v or {}).get("Value", "") if isinstance(v, dict) else (v or "")
+            _pa, _pt = _pv(_prev_release.get("ArtistName")), _pv(_prev_release.get("Title"))
+            if (_pa, _pt) != (o.artist, o.title):
+                log(f"  [update] ⚠ the earlier release says '{_pa} - {_pt}', this build '{o.artist} - "
+                    f"{o.title}' - keep the spelling the same as your CustomsForge entry")
+    except Exception as _pe:
+        log(f"  [update] earlier-release check skipped: {_pe}")
+    _folder = getattr(o, "song_folder", "") or key
+    proj_dir = os.path.join(o.out_dir, _folder)
+    os.makedirs(proj_dir, exist_ok=True)
+    log(f"Building Project: {proj_dir}")
+    result = {"proj_dir": proj_dir, "psarc": None, "packer_failed": False, "packer_output": "",
+              "version": getattr(o, "version", "1.0")}
+    # CustomsForge timing standard: the first beat on the 10 s mark, empty
+    # count-in measures before the music (2 by default), ~2 s of silence after.
+    # The NOTE OFFSET field is where bar 1 falls in the ORIGINAL audio (what the
+    # Sync page lines up), so the silence put in front of the audio is
+    # whatever makes bar 1 land right after those count-in measures:
+    #   _pad        silence added before the audio
+    #   _chart_lead bar 1 in the padded audio (= _pad + offset)
+    # Anything timed against the original audio (.lrc from lrclib / AI
+    # timestamps / the Sync page, tone-change times) is shifted by _pad;
+    # anything timed from the tab (notes, embedded lyrics) starts at _chart_lead.
+    _offset = float(getattr(o, "leadin", 0) or 0)
+    bpm_scale = float(getattr(o, "bpm_factor", 1.0) or 1.0)
+    # a band that didn't play to a click: place every bar where it's played
+    # (needs the split recording - the note check below uses the same split)
+    try:
+        _b1 = recording_timing(o, gp, log) if o.audio_path else None
+    except Exception as _te:
+        _b1 = None
+        log(f"  [sync] following the tempo skipped: {_te}")
+    if _b1 is not None:
+        _offset = _b1
+    _pad, _chart_lead, _count_in = gp2rs.count_in_layout(
+        gp, _offset, bpm_scale, lead=LEAD_SILENCE, min_measures=COUNT_IN_MEASURES)
+    log(f"  [timing] first beat at {LEAD_SILENCE:.0f}s, {_count_in} empty count-in "
+        f"measures, bar 1 at {_chart_lead:.2f}s ({_pad:.2f}s of silence added before the audio)")
+    if o.audio_path:
+        check_audio_quality(o.audio_path, log)
+        if (getattr(o, "audio_url", "") or "").strip():
+            log("  [audio] Note: this audio came from a YouTube/web rip. CustomsForge asks for a decent "
+                "audio file - ideally from the band's site or Bandcamp, but that isn't required. "
+                "Check it's the full song and sounds clean.")
+    audio_path = ensure_wav(o.audio_path, proj_dir, log, leadin=_pad, tail=TAIL_SILENCE) if o.audio_path else None
+
+    # Auto volume (DLC Builder parity): measure the ORIGINAL audio's loudness and
+    # set the Rocksmith volume to match ODLC, unless the user disabled it.
+    _vol = float(o.volume)
+    if getattr(o, "auto_volume", True) and o.audio_path:
+        _av = _auto_volume(o.audio_path, log)
+        if _av is not None:
+            _vol = _av
+
+    # Compare chart length to audio length using only bars that actually contain
+    # notes (get_gp_content_duration ignores trailing empty bars).
+    if o.audio_path and os.path.exists(o.audio_path):
+        gp_dur  = get_gp_content_duration(o.gp_path)
+        aud_dur = get_wav_duration(o.audio_path)
+        if gp_dur and aud_dur and aud_dur > 1.0:
+            _scale_note = f"BPM scale x{bpm_scale:.3f} applied" if bpm_scale != 1.0 else "no BPM scaling applied"
+            log(f"  [sync] GP content={gp_dur:.1f}s  Audio={aud_dur:.1f}s  ({_scale_note})")
+
+    arrangements, tones, used = [], [], set()
+    # SongLength must match the audio the game plays - the PADDED file. (It used
+    # to read the original file's length, ~12 s short, so the end of the song
+    # was cut off in game whenever the tab ended before the recording did.)
+    _audio_dur_for_xml = None
+    if audio_path and os.path.exists(audio_path):
+        _audio_dur_for_xml = get_wav_duration(audio_path)
+    _vxml, _voc_source_text = _chart_vocals(o, gp, _chart_lead, _pad, bpm_scale, log)
     # Sung lines in chart time - used to name automatic sections (chorus =
     # lines that come back) when the tab has no section markers.
     _lyric_lines = gp2rs.vocals_lines(_vxml) if _vxml else []
@@ -1327,14 +1752,40 @@ def build_project(o, log=print):
                            album=o.album, year=o.year, bpm_scale=bpm_scale,
                            audio_duration=_audio_dur_for_xml, count_in=_count_in,
                            cent_offset=1200.0 * math.log2(max(1.0, float(o.pitch or 440.0)) / 440.0),
-                           lyric_lines=_lyric_lines)
+                           lyric_lines=_lyric_lines,
+                           fhp_power_chords=getattr(o, "fhp_power_chords", ""),
+                           section_overrides=getattr(o, "section_overrides", None),
+                           fixes_off=getattr(o, "fixes_off", None),
+                           fixes_on=getattr(o, "fixes_on", None))
+    # the tab against the recording (notecheck.py): wrong / missing / extra notes
+    try:
+        args.note_fixes = note_check(o, log, gp) if o.audio_path else {}
+    except Exception as _ne:
+        args.note_fixes = {}
+        log(f"  [notes] check skipped: {_ne}")
+    try:
+        _tab_gaps(o, gp, _offset, bpm_scale, log)
+    except Exception as _ge:
+        log(f"  [tab] missing-part check skipped: {_ge}")
+    try:
+        args.lyric_lines, args.section_loud = _sections_from_audio(o, _pad, _lyric_lines, log)
+    except Exception:
+        args.section_loud = None
+    if args.section_overrides:
+        log(f"  [sections] using the {len(args.section_overrides)} sections set on the Editor page.")
     # Automatic tones for every track left on "Auto" (see plan_auto_tones).
     _auto_plan = {}
     _in_build = [t for t in o.tracks if t["include"] and t["arr"] != "Skip"]
     if any(t.get("tone_label") == TONE_AUTO for t in _in_build):
         try:
+            _gst = None
+            try:
+                _gst = (notecheck.stems_ready(o.audio_path, _notecheck_dir()) or {}).get("guitar") \
+                    if notecheck is not None else None
+            except Exception:
+                _gst = None
             _auto_plan = plan_auto_tones(gp, [{"index": t["index"], "arr": t["arr"]} for t in _in_build],
-                                         args, o.audio_path, log)
+                                         args, o.audio_path, log, pad=_pad, guitar_stem=_gst)
         except Exception as _te:
             log(f"  [tone] automatic tone pick failed ({_te}) - using the standard presets.")
             _auto_plan = {}
@@ -1421,8 +1872,56 @@ def build_project(o, log=print):
                 if _s1 is not None:
                     args.tone_events.append((_s1, 0))
             args.tone_names = (tone_key, list(_slot_keys))
+        # Automatic clean/distorted change: where the recording's guitars
+        # plainly switch sound, the part switches to the nearest tone of that
+        # kind and back (heard in the split recording).
+        if not _changes and _plan and _plan.get("alt") and _plan.get("alt_spans"):
+            _alt_key = f"{tone_key}_{_plan.get('alt_family', 'alt')}"
+            if _alt_key not in used:
+                _st = json.loads(json.dumps(_plan["alt"]))
+                _st["Key"] = _st["Name"] = _alt_key
+                tones.append(_st)
+                used.add(_alt_key)
+            if len(_slot_keys) < 2 or _slot_keys[0] != tone_key:
+                _slot_keys = [tone_key]
+                args.tone_events = []
+            _slot_keys = list(_slot_keys) + [_alt_key]
+            _ai = len(_slot_keys) - 1
+            for _s0, _s1 in _plan["alt_spans"]:
+                args.tone_events.append((_s0, _ai))
+                if _s1 is not None:
+                    args.tone_events.append((_s1, 0))
+            args.tone_events = sorted(args.tone_events)
+            args.tone_names = (tone_key, list(_slot_keys))
+            log(f"  [tone] {arr}: the guitars turn {_plan.get('alt_family')} in {len(_plan['alt_spans'])} "
+                "stretch(es) of the recording - tone changes added there.")
 
+        args._review = {}
+        args.fill_from = None if is_bass else _fill_source(o, trk, gp)
         xml, _, _, _ = gp2rs.make_arrangement(gp, trk["index"], args)
+        if args.fill_from is not None:
+            _fr = getattr(args, "fill_report", None)
+            _partner = FILL_PARTNER.get(arr, "Rhythm")
+            _many = isinstance(args.fill_from, (list, tuple)) and len(args.fill_from) > 1
+            if _fr and _fr[1]:
+                log(f"  [parts] {arr}: plays the {'rhythm guitars' if _many else _partner + ' part'} in the "
+                    f"{_fr[0]} bar(s) where the lead guitar rests ({_fr[1]} notes), like CF staff charts.")
+            elif _fr is None:
+                log(f"  [parts] {arr}: the {'rhythm parts are' if _many else _partner + ' part is'} tuned "
+                    f"differently - its rests stay empty.")
+        for _fx in args._review.get("fixes", []):
+            _ft = _fx["time"]
+            if not _fx.get("sure", True) and not _fx.get("on"):
+                continue                  # a suggestion nobody ticked
+            _ft = max(0.0, _ft - _pad)        # time in the song, as on the Editor page
+            if _fx.get("on"):
+                log(f"  [fix] {arr}, bar {_fx['bar']} ({int(_ft) // 60}:{int(_ft) % 60:02d}): {_fx['text']}."
+                    + ("" if result.get("_fix_hint") else
+                       " (Untick a change on the Editor page to keep the tab as written.)"))
+                result["_fix_hint"] = True
+            else:
+                log(f"  [fix] {arr}, bar {_fx['bar']}: left as written (switched off on the Editor page).")
+        args._review = None
         _bare_tab_check(xml, args.arr, log)
         xml_name = f"{key}_{slug}.xml"
         xml_full = os.path.join(proj_dir, xml_name)
@@ -1455,7 +1954,11 @@ def build_project(o, log=print):
                        "PersistentID": str(uuid.uuid4())}
         try:
             import lyric_font as _lf
-            if _voc_source_text and _lf.needs_custom_font(gp2rs.normalize_lyric(_voc_source_text)):
+            # "lyric_font": true in the project file makes the song's own lyric
+            # font for plain English lyrics too (tighter letter spacing than
+            # Rocksmith's built-in font)
+            if _voc_source_text and (_lf.needs_custom_font(gp2rs.normalize_lyric(_voc_source_text))
+                                     or getattr(o, "lyric_font", False)):
                 _plain = [ln.strip() for ln in gp2rs.normalize_lyric(_voc_source_text).splitlines() if ln.strip()]
                 _res = _lf.generate(_plain, proj_dir, f"{key}_lyricfont", log)
                 if _res:
@@ -1538,8 +2041,58 @@ def build_project(o, log=print):
         import cdlc_check
         result["issues"] = cdlc_check.check_build(result.get("xmls", []),
                                                   result.get("vocals_xml"), log)
+        # Charter's (the chart editor's) own rules on top of DLC Builder's
+        try:
+            result["charter"] = cdlc_check.charter_report(result.get("xmls", []), log)
+        except Exception as _che:
+            log(f"  [charter] check skipped: {_che}")
     except Exception as _ce:
         log(f"  [check] validation skipped: {_ce}")
+    # CustomsForge charting standards (cf_standards.py): what a reviewer looks
+    # at beyond DLC Builder's own check - sections, hand positions, chord
+    # fingerings, slides, sustains, hand shapes, lyrics.
+    try:
+        import cf_standards
+        _std = []
+        for _xp, _lbl, _ib, _to, _tp in result.get("xmls", []):
+            _fnd = cf_standards.check_arrangement(_xp, is_text=False)
+            cf_standards.report(_fnd, log, _lbl)
+            _std += [(_lbl,) + tuple(_x) for _x in _fnd]
+        if result.get("vocals_xml"):
+            with open(result["vocals_xml"][0], encoding="utf-8") as _vf2:
+                _vtxt = _vf2.read()
+            _fnd = cf_standards.check_vocals(_vtxt, syllables=gp2rs.lyric_syllable_counter(_vtxt), is_text=True)
+            cf_standards.report(_fnd, log, "Lyrics")
+            _std += [("Lyrics",) + tuple(_x) for _x in _fnd]
+        result["standards"] = _std
+        try:
+            _nmark = sum(1 for _mb in gp.masterbars if _mb.find("Section") is not None)
+        except Exception:
+            _nmark = 99
+        if _nmark < 3:
+            log("  [standards] ⚠ This tab has no section markers (Intro, Verse, Chorus...), so the "
+                "sections were worked out from the music. A reviewer checks that they follow the "
+                "song - add the markers in Guitar Pro (or check the section list) before uploading.")
+        log("  [standards] Not something the app can check: that the notes match the recording, "
+            "and that the tones sound like the song.")
+    except Exception as _se:
+        log(f"  [standards] check skipped: {_se}")
+    # Reference charts: compare with the charts in the 'examples' folder next
+    # to the tab (or the song's "reference_charts" folder) - see reference_charts.py
+    try:
+        import reference_charts
+        _rdir = reference_charts.find_folder(getattr(o, "gp_path", ""), getattr(o, "reference_dir", ""))
+        if _rdir:
+            _rprof = reference_charts.build_profile(_rdir, _find_rsddc(o), log)
+            if _rprof and _rprof.get("parts"):
+                result["reference"] = reference_charts.report(
+                    [(_xp, _lbl) for _xp, _lbl, _ib, _to, _tp in result.get("xmls", [])],
+                    _rprof, log, offset=float(_pad or 0.0))
+        else:
+            log("  [reference] no 'examples' folder next to the tab - put .psarc files of charts you "
+                "trust there and every build is compared with them")
+    except Exception as _rfe:
+        log(f"  [reference] comparison skipped: {_rfe}")
     # Source-audio quality (lossy cut-off) - a plain note on the Log page.
     try:
         import cdlc_check as _cq
@@ -1579,6 +2132,17 @@ def build_project(o, log=print):
             except Exception as _re:
                 log(f"  [psarc] rename failed: {_re}")
 
+    # An update replaces the earlier version: once the new .psarc exists, the
+    # old version's files go (this song's folder and the earlier build's).
+    try:
+        if result.get("psarc") and os.path.isfile(result["psarc"]) and not result.get("packer_failed"):
+            _old_dirs = [proj_dir, os.path.dirname(result["psarc"])]
+            if _prev_release and _prev_release.get("_path"):
+                _old_dirs.append(os.path.dirname(_prev_release["_path"]))
+            result["old_removed"] = _remove_old_versions(o, _old_dirs, log)
+    except Exception as _oe:
+        log(f"  [update] old-version cleanup skipped: {_oe}")
+
     # What CustomsForge's upload page asks for, gathered from this build
     try:
         import cf_check
@@ -1610,6 +2174,13 @@ def build_project(o, log=print):
         log(f"  [cf] upload info skipped: {_ue}")
 
     log(f"\nDONE. Project saved to {proj_dir}")
+    try:
+        import datetime as _dtl
+        with open(os.path.join(proj_dir, "build_log.txt"), "w", encoding="utf-8") as _lf:
+            _lf.write(f"RS Studio build - {_dtl.datetime.now():%Y-%m-%d %H:%M} - version "
+                      f"{getattr(o, 'version', '')}\n\n" + "\n".join(_log_lines) + "\n")
+    except Exception:
+        pass
     return result
 
 
@@ -1641,7 +2212,42 @@ def run_gui():
     root = tk.Tk()
     root.title("RS STUDIO")
     root.minsize(1000, 700)
-    root.state("zoomed")          # start maximised on Windows
+    try:
+        root.state("zoomed")          # start maximised on Windows
+    except Exception:
+        pass
+
+    # patch_errlog_v1: an error inside a click (opening a project, a button)
+    # used to vanish - the exe has no console - so the click just did nothing.
+    # Now it's written to 'RS Studio errors.log' next to the app and shown.
+    def _error_log_path():
+        return os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "RS Studio errors.log")
+
+    def _record_error(where, exc, val, tb):
+        import traceback as _tbx
+        import datetime as _dtx
+        text = "".join(_tbx.format_exception(exc, val, tb))
+        try:
+            with open(_error_log_path(), "a", encoding="utf-8") as _f:
+                _f.write(f"\n=== {_dtx.datetime.now():%Y-%m-%d %H:%M:%S}  ({where})\n{text}")
+        except Exception:
+            pass
+        return text
+
+    def _tk_error(exc, val, tb):
+        text = _record_error("window", exc, val, tb)
+        try:
+            messagebox.showerror("Something went wrong",
+                                 f"{val}\n\nThe details are saved in 'RS Studio errors.log' next to the app.\n\n"
+                                 + text[-900:])
+        except Exception:
+            pass
+    root.report_callback_exception = _tk_error
+    try:
+        import threading as _thx
+        _thx.excepthook = lambda a: _record_error("background", a.exc_type, a.exc_value, a.exc_traceback)
+    except Exception:
+        pass
 
     try:
         base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -1660,9 +2266,8 @@ def run_gui():
         glass_ui.style_all_windows(root, lambda: COL["bg"], lambda: COL["fg"])
 
     _install_fresh_paste(root)
-    vars_ = {k: tk.StringVar() for k in ["gp", "lyrics", "audio", "preview_audio", "art", "out", "psarc_out", "title", "artist", "album", "year", "leadin", "volume", "audio_url", "slop_url", "slop_exe", "appid", "scroll_speed", "pitch", "bpm", "bpm_factor", "lrc_offset", "charter", "tune_shift", "version"]}
+    vars_ = {k: tk.StringVar() for k in ["gp", "lyrics", "audio", "preview_audio", "art", "out", "psarc_out", "title", "artist", "album", "year", "leadin", "volume", "audio_url", "appid", "scroll_speed", "pitch", "bpm", "bpm_factor", "lrc_offset", "charter", "tune_shift", "version"]}
     vars_["leadin"].set("0.0"); vars_["volume"].set("-8.0"); vars_["year"].set("2026"); vars_["bpm"].set("120"); vars_["bpm_factor"].set("1.000"); vars_["lrc_offset"].set("0.0")
-    vars_["slop_url"].set("http://localhost:8000")
     vars_["appid"].set("248750"); vars_["scroll_speed"].set("1.3"); vars_["pitch"].set("440.0"); vars_["tune_shift"].set("0")
     vars_["version"].set("1.0")
     # Status of the automatic tab-to-audio line-up (shown on Main + Sync pages)
@@ -1684,7 +2289,7 @@ def run_gui():
             break
         except Exception:
             continue
-    for _k in ("out", "psarc_out", "slop_url", "slop_exe", "appid", "scroll_speed", "volume", "charter"):
+    for _k in ("out", "psarc_out", "appid", "scroll_speed", "volume", "charter"):
         if _s.get(_k): vars_[_k].set(_s[_k])
     # Default project folder to <exe dir>/RS Studio Projects if never set
     if not vars_["out"].get():
@@ -1874,13 +2479,15 @@ def run_gui():
     nav_label(sidebar, 4, "⬡", "Main", "main")
     nav_label(sidebar, 5, "🎯", "Sync & Verify", "sync")
     nav_label(sidebar, 6, "🎚", "Tone", "tone")
-    nav_label(sidebar, 7, "🎸", "Slopsmith", "slopsmith")
-    _side_section(8, "APP")
-    nav_label(sidebar, 9, "◐", "Theme", "theme"); nav_label(sidebar, 10, "≡", "Log", "log")
-    nav_label(sidebar, 11, "?", "Help", "help")
+    nav_label(sidebar, 7, "✎", "Editor", "editor")
+    _side_section(9, "APP")
+    nav_label(sidebar, 10, "◐", "Theme", "theme"); nav_label(sidebar, 11, "≡", "Log", "log")
+    nav_label(sidebar, 12, "?", "Help", "help")
 
-    sidebar.rowconfigure(12, weight=1)
+    sidebar.rowconfigure(13, weight=1)
 
+    _editor_api = [None]
+    _notes_bg = [None]                    # starts the background note check (set by the Editor page)
     page_container = styled(tk.Frame(root), bg="surface")
     page_container.grid(row=0, column=1, sticky="nsew"); page_container.rowconfigure(0, weight=1); page_container.columnconfigure(0, weight=1)
     pages = {}
@@ -1897,6 +2504,9 @@ def run_gui():
         current_page.set(name)
         for _pg, _nav in _nav_items.items():
             _nav.select(_pg == name)
+        if name == "editor" and _editor_api[0] is not None:
+            try: _editor_api[0].refresh()
+            except Exception: pass
         refresh_theme(root, ttk)
         # Player bar only makes sense on the main page
         try:
@@ -1919,8 +2529,8 @@ def run_gui():
                 pass
 
     def _persist_settings(*_):
-        save_settings({k: vars_[k].get() for k in ("out","psarc_out","slop_url","slop_exe","appid","scroll_speed","volume","charter")})
-    for _pk in ("out","psarc_out","slop_url","slop_exe","appid","scroll_speed","volume","charter"):
+        save_settings({k: vars_[k].get() for k in ("out","psarc_out","appid","scroll_speed","volume","charter")})
+    for _pk in ("out","psarc_out","appid","scroll_speed","volume","charter"):
         vars_[_pk].trace_add("write", _persist_settings)
 
     def page_header(parent, text):
@@ -2514,7 +3124,12 @@ def run_gui():
                     if not _read_project_file(g):
                         vars_["version"].set(ver or "1.0")
                     # Keep the line-up saved with this project instead of re-detecting it
-                    if ld:
+                    # (patch_projtiming_v1: 0 means it was saved before the line-up ran)
+                    try:
+                        _ld_ok = bool(ld) and abs(float(ld)) > 1e-9
+                    except ValueError:
+                        _ld_ok = False
+                    if _ld_ok:
                         vars_["leadin"].set(ld); vars_["bpm_factor"].set(bf or "1.000")
                         vars_["lrc_offset"].set(lo or "0.0")
                         vars_["pitch"].set(pt or "440.0"); vars_["tune_shift"].set(tsh or "0")
@@ -2523,6 +3138,9 @@ def run_gui():
                         try: _bar1 = f"{float(ld):.2f}s"
                         except ValueError: _bar1 = ld
                         align_status_var.set(f"✓ Using this project's saved line-up (bar 1 at {_bar1}).")
+                    _pf2 = _read_project_file(g)
+                    if _pf2:
+                        _apply_project_timing(_pf2)
                 root.after(50, lambda: (load_gp(g, _keep_media=True), _restore_timing()))
 
             for w in (row, info, name_lbl):
@@ -2583,7 +3201,11 @@ def run_gui():
             canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
         elif pg == "help":
             help_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+        elif pg == "editor" and _editor_api[0] is not None:
+            _editor_api[0].scroll(e.delta)
     root.bind_all("<MouseWheel>", _mouse_scroll)
+    root._rs_test = SimpleNamespace(show_page=show_page, vars=vars_, editor=_editor_api,
+                                    load_gp=lambda _p: load_gp(_p))
 
     content = styled(tk.Frame(scroll_frame), bg="surface"); content.pack(fill="both", expand=True, padx=28, pady=20)
 
@@ -3006,6 +3628,18 @@ def run_gui():
             if _try_melody_lyrics(gp_path, lyr):
                 return
         if not lyr:
+            # patch_tablrc_v1: lyrics that came with the tab (the PDF import
+            # writes "<tab>.lrc", timed to the tab's own bars) beat anything
+            # found online - those are often timed to a different release
+            try:
+                _b = os.path.splitext(gp_path)[0]
+                for _c in (_b + ".lrc", re.sub(r"_converted$", "", _b) + ".lrc"):
+                    if os.path.isfile(_c) and gp2rs.lrc_is_beat_relative(_c):
+                        vars_["lyrics"].set(_c)
+                        _lyr_status_var.set("✓ Using the lyrics that came with the tab (already timed to its bars).")
+                        return
+            except Exception:
+                pass
             if not has_audio:
                 _lyr_status_var.set("Lyrics are found and timed automatically once the audio is in.")
                 return
@@ -3233,360 +3867,6 @@ def run_gui():
     styled(tk.Label(sp_btns, textvariable=_sp_status, font=("Segoe UI", 9), anchor="w"),
            fg="dim", bg="card").pack(side="left", padx=(14, 0))
     _sp_show_status()
-
-    # ══════════════════════════════════════════════════════════════════════
-    # PAGE: SLOPSMITH GAMEPLAY EMBED
-    # ══════════════════════════════════════════════════════════════════════
-    slop_embed_page = styled(tk.Frame(page_container), bg="surface")
-    pages["slopsmith"] = slop_embed_page
-    page_header(slop_embed_page, "Slopsmith  —  Verify & Test")
-
-    _slop_embed_state = {"hwnd": 0, "pid": 0}
-
-    slop_embed_body = styled(tk.Frame(slop_embed_page), bg="surface")
-    slop_embed_body.pack(fill="both", expand=True, padx=28, pady=(12, 16))
-
-    # ── toolbar ──────────────────────────────────────────────────────────
-    slop_tb = styled(tk.Frame(slop_embed_body), bg="surface")
-    slop_tb.pack(fill="x", pady=(0, 8))
-
-    _slop_embed_status = tk.StringVar(value="Slopsmith not running — click Launch to start.")
-
-    def _slop_embed_launch(relaunch=False):
-        exe = vars_["slop_exe"].get().strip()
-        if not exe or not os.path.isfile(exe):
-            exe = _find_slopsmith_exe()
-            if exe: vars_["slop_exe"].set(exe)
-            else:
-                _slop_embed_status.set("Slopsmith not found — set path in Settings.")
-                return
-        # Kill existing Slopsmith so it rescans fresh on relaunch
-        if relaunch:
-            old_pid = _slop_embed_state.get("pid", 0)
-            _slop_embed_state["_keep_alive"] = False
-            _slop_embed_state["hwnd"] = 0
-            _slop_embed_state["pid"] = 0
-            if old_pid:
-                try:
-                    subprocess.run(["taskkill", "/PID", str(old_pid), "/F"],
-                                   capture_output=True, creationflags=CREATE_NO_WINDOW)
-                except Exception: pass
-        _slop_embed_status.set("Launching Slopsmith…")
-        _slop_embed_state["_embed_retries"] = 0
-
-        def _do_launch():
-            try:
-                proc = subprocess.Popen([exe])
-                _slop_embed_state["pid"] = proc.pid
-                # Give Electron app time to fully start (6s first launch, 3s relaunch)
-                wait_ms = 3500 if relaunch else 6000
-                root.after(wait_ms, _slop_try_embed)
-            except Exception as ex:
-                root.after(0, lambda ex=ex: _slop_embed_status.set(f"Launch failed: {ex}"))
-
-        # Run the launch in a thread so any OS delay doesn't block the UI
-        threading.Thread(target=_do_launch, daemon=True).start()
-
-    def _slop_try_embed():
-        import ctypes
-        pid = _slop_embed_state.get("pid", 0)
-        hwnd = [0]
-
-        def _get_pid(h):
-            b = ctypes.c_ulong(); ctypes.windll.user32.GetWindowThreadProcessId(h, ctypes.byref(b)); return b.value
-
-        def _cb(h, _):
-            if not ctypes.windll.user32.IsWindowVisible(h): return True
-            buf = ctypes.create_unicode_buffer(512)
-            ctypes.windll.user32.GetWindowTextW(h, buf, 512)
-            if pid and _get_pid(h) == pid: hwnd[0] = h; return False
-            if "slopsmith" in buf.value.lower(): hwnd[0] = h; return False
-            return True
-
-        PROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
-        ctypes.windll.user32.EnumWindows(PROC(_cb), 0)
-
-        if not hwnd[0]:
-            r = _slop_embed_state.get("_embed_retries", 0)
-            if r < 30:
-                _slop_embed_state["_embed_retries"] = r + 1
-                _slop_embed_status.set(f"Waiting for Slopsmith window… ({r+1}/30)")
-                root.after(2000, _slop_try_embed)
-            else:
-                _slop_embed_status.set("Couldn’t find Slopsmith window. Try clicking  ↺ Re-embed.")
-            return
-
-        _do_embed(hwnd[0])
-
-    def _do_embed(h):
-        """Reparent window handle h into the Slopsmith canvas. Shared by the
-        auto-launch path (_slop_try_embed) and the manual "Embed by title" button,
-        which previously called this name without it ever being defined."""
-        import ctypes
-        _slop_embed_state["hwnd"] = h
-        _slop_embed_state["_embed_retries"] = 0
-
-        SW_HIDE = 0; SW_SHOW = 5
-        GWL_STYLE = -16
-        WS_CHILD = 0x40000000; WS_VISIBLE = 0x10000000
-
-        # Hide window immediately so it doesn't flash on screen
-        ctypes.windll.user32.ShowWindow(h, SW_HIDE)
-
-        # Strip title bar / resize border, reparent, position — all while hidden
-        ctypes.windll.user32.SetWindowLongW(h, GWL_STYLE,
-            WS_CHILD | WS_VISIBLE)
-        parent_hwnd = slop_embed_canvas.winfo_id()
-        ctypes.windll.user32.SetParent(h, parent_hwnd)
-        cw = slop_embed_canvas.winfo_width() or 1200
-        ch = slop_embed_canvas.winfo_height() or 700
-        ctypes.windll.user32.MoveWindow(h, 0, 0, cw, ch, False)
-
-        # Now show it in-place — no external flash
-        ctypes.windll.user32.ShowWindow(h, SW_SHOW)
-        ctypes.windll.user32.UpdateWindow(h)
-
-        _slop_embed_status.set("✓ Slopsmith embedded.")
-        try: _slop_placeholder.place_forget()
-        except Exception: pass
-        root.after(0, lambda: btn_slop_detach.configure(state="normal"))
-        root.after(0, lambda: btn_slop_embed.configure(text="↺ Re-embed", state="normal"))
-        root.after(400, lambda: ctypes.windll.user32.SetFocus(h))
-        slop_embed_canvas.bind("<Button-1>", lambda e: ctypes.windll.user32.SetFocus(h), add="+")
-        _slop_embed_state["_keep_alive"] = True
-        _slop_keep_embedded()
-
-    def _slop_keep_embedded():
-        if not _slop_embed_state.get("_keep_alive"): return
-        h = _slop_embed_state.get("hwnd", 0)
-        if not h: return
-        import ctypes, ctypes.wintypes
-        try:
-            parent_hwnd = slop_embed_canvas.winfo_id()
-            cw = slop_embed_canvas.winfo_width() or 1200
-            ch = slop_embed_canvas.winfo_height() or 700
-            if ctypes.windll.user32.GetParent(h) != parent_hwnd:
-                GWL_STYLE = -16; WS_CHILD = 0x40000000; WS_VISIBLE = 0x10000000
-                ctypes.windll.user32.SetParent(h, parent_hwnd)
-                ctypes.windll.user32.SetWindowLongW(h, GWL_STYLE, WS_CHILD | WS_VISIBLE)
-                ctypes.windll.user32.MoveWindow(h, 0, 0, cw, ch, True)
-            else:
-                rect = ctypes.wintypes.RECT()
-                ctypes.windll.user32.GetWindowRect(h, ctypes.byref(rect))
-                if (rect.right-rect.left) != cw or (rect.bottom-rect.top) != ch:
-                    ctypes.windll.user32.MoveWindow(h, 0, 0, cw, ch, True)
-        except Exception: pass
-        root.after(3000, _slop_keep_embedded)
-
-    def _slop_on_resize(event):
-        h = _slop_embed_state.get("hwnd", 0)
-        if not h: return
-        import ctypes
-        try: ctypes.windll.user32.MoveWindow(h, 0, 0, event.width, event.height, True)
-        except Exception: pass
-
-    def _slop_detach():
-        import ctypes
-        _slop_embed_state["_keep_alive"] = False
-        h = _slop_embed_state.get("hwnd", 0)
-        if h:
-            ctypes.windll.user32.SetParent(h, 0)
-            ctypes.windll.user32.SetWindowLongW(h, -16, 0x00CF0000 | 0x10000000)
-            ctypes.windll.user32.ShowWindow(h, 9)
-            _slop_embed_state["hwnd"] = 0; _slop_embed_state["pid"] = 0
-            _slop_embed_status.set("Slopsmith detached.")
-            btn_slop_detach.configure(state="disabled")
-            btn_slop_embed.configure(text="▶  Launch & Embed Slopsmith", state="normal")
-
-    btn_slop_embed = GlassButton(slop_tb, text="▶  Launch & Embed Slopsmith",
-                               font=("Segoe UI Semibold", 10), cursor="hand2",
-                               command=_slop_embed_launch, relief="flat", bd=0,
-                               padx=18, pady=8, fg="white",
-                               bg=COL["ok"], activebackground=COL["ok"])
-    btn_slop_embed.pack(side="left", padx=(0, 8))
-
-    btn_slop_detach = GlassButton(slop_tb, text="⤢  Detach to Window",
-                                font=("Segoe UI", 9), cursor="hand2",
-                                command=_slop_detach, relief="flat", bd=0,
-                                padx=12, pady=8, state="disabled",
-                                bg=COL["card2"], fg=COL["fg"],
-                                activebackground=COL["border_hi"])
-    btn_slop_detach.pack(side="left", padx=(0, 8))
-
-    def _slop_browse_exe():
-        p = filedialog.askopenfilename(
-            title="Find Slopsmith.exe",
-            filetypes=[("Executable", "*.exe"), ("All files", "*.*")])
-        if p:
-            vars_["slop_exe"].set(p)
-            _slop_embed_status.set(f"Exe set: {os.path.basename(p)} — click Launch & Embed.")
-
-    GlassButton(slop_tb, text="📂 Set Exe",
-              font=("Segoe UI", 8), cursor="hand2",
-              command=_slop_browse_exe, relief="flat", bd=0,
-              padx=10, pady=8,
-              bg=COL["card2"], fg=COL["muted"],
-              activebackground=COL["border_hi"]).pack(side="left", padx=(0, 4))
-
-    def _slop_embed_running():
-        """Try to embed Slopsmith if it's already open."""
-        _slop_embed_state["_embed_retries"] = 0
-        _slop_embed_status.set("Looking for running Slopsmith window…")
-        root.after(100, _slop_try_embed)
-
-    GlassButton(slop_tb, text="↺ Already Running",
-              font=("Segoe UI", 8), cursor="hand2",
-              command=_slop_embed_running, relief="flat", bd=0,
-              padx=10, pady=8,
-              bg=COL["card2"], fg=COL["muted"],
-              activebackground=COL["border_hi"]).pack(side="left", padx=(0, 12))
-
-    def _slop_list_windows():
-        """Log all visible windows so user can find Slopsmith's actual title."""
-        import ctypes, ctypes.wintypes
-        wins = []
-        def _cb(h, _):
-            if not ctypes.windll.user32.IsWindowVisible(h): return True
-            buf = ctypes.create_unicode_buffer(512)
-            ctypes.windll.user32.GetWindowTextW(h, buf, 512)
-            t = buf.value.strip()
-            if not t: return True
-            rect = ctypes.wintypes.RECT()
-            ctypes.windll.user32.GetWindowRect(h, ctypes.byref(rect))
-            w = rect.right - rect.left; hh = rect.bottom - rect.top
-            if w > 100 and hh > 100: wins.append((h, t, w, hh))
-            return True
-        P = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
-        ctypes.windll.user32.EnumWindows(P(_cb), 0)
-        log(f"  [windows] {len(wins)} visible windows:")
-        for h, t, w, hh in sorted(wins, key=lambda x: -(x[2]*x[3]))[:30]:
-            log(f"    {h:#010x}  {w}x{hh}  \"{t}\"")
-        _slop_embed_status.set(f"Listed {len(wins)} windows in Log — find Slopsmith's title there, then use Embed by Title.")
-        show_page("log")
-
-    GlassButton(slop_tb, text="📋 List Windows",
-              font=("Segoe UI", 8), cursor="hand2",
-              command=_slop_list_windows, relief="flat", bd=0,
-              padx=10, pady=8,
-              bg=COL["card2"], fg=COL["muted"],
-              activebackground=COL["border_hi"]).pack(side="left", padx=(0, 12))
-
-    # ── Manual embed by title ─────────────────────────────────────────────
-    slop_tb2 = styled(tk.Frame(slop_embed_body), bg="surface")
-    slop_tb2.pack(fill="x", pady=(0, 6))
-
-    styled(tk.Label(slop_tb2, text="Embed by title (if auto fails):",
-                    font=("Segoe UI", 8)),
-           fg="muted", bg="surface").pack(side="left", padx=(0, 6))
-
-    _slop_manual_title = tk.StringVar(value="")
-    _mt_ef = styled(tk.Frame(slop_tb2, highlightthickness=1), bg="field", highlightbackground="border")
-    _mt_ef.pack(side="left", ipady=1)
-    _mt_entry = styled(tk.Entry(_mt_ef, textvariable=_slop_manual_title,
-                                font=("Segoe UI", 9), relief="flat",
-                                bd=3, highlightthickness=0, width=22),
-                       bg="field", fg="fg", insertbackground="accent_hi")
-    _mt_entry.pack()
-    _mt_entry.bind("<FocusIn>",  lambda e: _hl(_mt_ef, "accent"))
-    _mt_entry.bind("<FocusOut>", lambda e: _hl(_mt_ef, "border"))
-
-    def _slop_embed_by_title():
-        import ctypes, ctypes.wintypes
-        kw = _slop_manual_title.get().strip().lower()
-        if not kw:
-            _slop_embed_status.set("Enter part of the window title first.")
-            return
-        best_h = 0; best_area = 0
-        def _cb(h, _):
-            nonlocal best_h, best_area
-            if not ctypes.windll.user32.IsWindowVisible(h): return True
-            buf = ctypes.create_unicode_buffer(512)
-            ctypes.windll.user32.GetWindowTextW(h, buf, 512)
-            if kw not in buf.value.lower(): return True
-            rect = ctypes.wintypes.RECT()
-            ctypes.windll.user32.GetWindowRect(h, ctypes.byref(rect))
-            w = rect.right - rect.left; hh = rect.bottom - rect.top
-            if w * hh > best_area and w > 100 and hh > 100:
-                best_area = w * hh; best_h = h
-            return True
-        P = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
-        ctypes.windll.user32.EnumWindows(P(_cb), 0)
-        if best_h:
-            log(f"  [slop-embed] Manual embed: HWND={best_h:#010x}")
-            _do_embed(best_h)
-        else:
-            _slop_embed_status.set(f"No visible window matching \"{kw}\" — check Log for window list.")
-
-    GlassButton(slop_tb2, text="Embed ↗", cursor="hand2",
-              font=("Segoe UI Semibold", 9), relief="flat", bd=0,
-              padx=12, pady=5, fg="white",
-              bg=COL["accent"], activebackground=COL["accent_hi"],
-              command=_slop_embed_by_title).pack(side="left", padx=(4, 12))
-
-    styled(tk.Label(slop_tb2, textvariable=_slop_embed_status, font=("Segoe UI", 8)),
-           fg="dim", bg="surface").pack(side="left")
-
-    # ── Docker / web Slopsmith (moved here from the old Sync Tuner page) ──
-    slop_tb3 = styled(tk.Frame(slop_embed_body), bg="surface")
-    slop_tb3.pack(fill="x", pady=(0, 8))
-    slop_status_var = tk.StringVar(value="")
-    styled(tk.Label(slop_tb3, text="Docker URL:", font=("Segoe UI", 8)),
-           fg="muted", bg="surface").pack(side="left")
-    _url_ef = styled(tk.Frame(slop_tb3, highlightthickness=1),
-                     bg="field", highlightbackground="border")
-    _url_ef.pack(side="left", padx=(6, 6), ipady=1)
-    styled(tk.Entry(_url_ef, textvariable=vars_["slop_url"], font=("Segoe UI", 9),
-                    relief="flat", bd=3, highlightthickness=0, width=24),
-           bg="field", fg="fg", insertbackground="accent_hi").pack()
-
-    def _ping_slop():
-        url = (vars_["slop_url"].get().strip() or "http://localhost:8000").rstrip("/")
-        slop_status_var.set("Connecting…")
-        def _w():
-            try:
-                req = urllib.request.Request(f"{url}/api/songs?limit=1",
-                                             headers={"Accept": "application/json"})
-                with urllib.request.urlopen(req, timeout=4) as r: r.read()
-                root.after(0, lambda: slop_status_var.set("● Running"))
-            except Exception:
-                root.after(0, lambda: slop_status_var.set("○ Not reachable"))
-        threading.Thread(target=_w, daemon=True).start()
-
-    def _open_slop():
-        import webbrowser
-        webbrowser.open(vars_["slop_url"].get().strip() or "http://localhost:8000")
-
-    GlassButton(slop_tb3, text="Test", font=("Segoe UI", 8), cursor="hand2",
-              command=_ping_slop, relief="flat", bd=0, padx=8, pady=4,
-              bg=COL["card2"], fg=COL["fg"],
-              activebackground=COL["border_hi"]).pack(side="left", padx=(0, 4))
-    GlassButton(slop_tb3, text="Open in Browser ↗", font=("Segoe UI", 8),
-              cursor="hand2", command=_open_slop, relief="flat", bd=0,
-              padx=10, pady=4, fg="white",
-              bg=COL["accent"], activebackground=COL["accent_hi"]).pack(side="left")
-    styled(tk.Label(slop_tb3, textvariable=slop_status_var, font=("Segoe UI", 8)),
-           fg="ok", bg="surface").pack(side="left", padx=(10, 0))
-
-    # ── embed canvas ──────────────────────────────────────────────────────
-    slop_embed_canvas = styled(tk.Frame(slop_embed_body, bg="black",
-                                        highlightthickness=1, highlightbackground=COL["border"]),
-                               bg="surface")
-    slop_embed_canvas.pack(fill="both", expand=True)
-    slop_embed_canvas.bind("<Configure>", _slop_on_resize)
-
-    # Placeholder text shown before Slopsmith is embedded
-    _slop_placeholder = styled(tk.Label(slop_embed_canvas,
-                                         text="▶  Launch & Embed Slopsmith to see the 3D highway here",
-                                         font=("Segoe UI", 13)), fg="muted", bg="black")
-    _slop_placeholder.place(relx=0.5, rely=0.5, anchor="center")
-
-    # Auto-hide placeholder when embed is active
-    def _slop_page_shown():
-        if _slop_embed_state.get("hwnd", 0):
-            _slop_placeholder.place_forget()
-        else:
-            _slop_placeholder.place(relx=0.5, rely=0.5, anchor="center")
-    slop_embed_page.bind("<Visibility>", lambda e: root.after(100, _slop_page_shown))
 
     # ══════════════════════════════════════════════════════════════════════
     # PAGE: SYNC & VERIFY
@@ -4326,6 +4606,15 @@ def run_gui():
                     st = int(cn.get("string", "0"))
                     if 0 <= st < 6:
                         cf[(int(round(t * 1000)), st)] = fingers[cid][st]
+        # how long each note really rings in the chart: {(time_ms, string): seconds}
+        sus = {}
+        if lv is not None:
+            for nn_ in lv.iter("note"):
+                sus[(int(round(float(nn_.get("time")) * 1000)), int(nn_.get("string", "0")))] = float(nn_.get("sustain") or 0)
+            for c in lv.iter("chord"):
+                for cn in c.iter("chordNote"):
+                    sus[(int(round(float(c.get("time")) * 1000)), int(cn.get("string", "0")))] = float(cn.get("sustain") or 0)
+        _sv["chart_sus"] = sus
         anchors.sort()
         return anchors, cf
 
@@ -4371,7 +4660,17 @@ def run_gui():
                                       artist="", album="", year="", bpm_scale=bfs,
                                       audio_duration=(_sv.get("audio_dur") or None), count_in=2,
                                       cent_offset=0.0, lyric_lines=[], erb=False)
+                _sv["chart_sus"] = {}
                 _sv["anchors"], _sv["chord_fingers"] = _sv_chart_hand(gp2rs.make_arrangement(gp, ti, _xa)[0])
+                # sustains as the chart has them (cut before the next note), not as the tab writes them
+                _cs = _sv.get("chart_sus") or {}
+                if _cs:
+                    for _nd in notes:
+                        _k = (int(round(_nd["t"] * 1000)), _nd["s"])
+                        for _d in (0, -1, 1):
+                            if (_k[0] + _d, _k[1]) in _cs:
+                                _nd["sus"] = _cs[(_k[0] + _d, _k[1])]
+                                break
             except Exception:
                 try:
                     _singles, _chords, _templ, _hints = gp2rs.group_chords(notes_rs)
@@ -4625,6 +4924,48 @@ def run_gui():
                 log(f"  [tuning] check skipped: {ex}")
         return off, sc, conf, tune
 
+    def _tune_only(off, sc):
+        """patch_tunepin_v1: the tuning check for a line-up that was pinned in
+        the project file (or restored) instead of worked out - the automatic
+        line-up is where it normally runs. Builds wait for it like a line-up."""
+        gp_path, audio = vars_["gp"].get(), vars_["audio"].get()
+        if not (gp_path and os.path.isfile(gp_path) and audio and os.path.isfile(audio)):
+            return
+        if _align["busy"] or tune_status_var.get().startswith(("✓", "⏳")):
+            return
+        key = (gp_path, audio)
+        _align["busy"] = True
+        _align["done"].clear()
+        tune_status_var.set("⏳ Checking the recording's tuning…")
+
+        def _work():
+            tune = None
+            try:
+                import truetune
+                ff = _find_exe("ffmpeg")
+                if not ff:
+                    raise RuntimeError("ffmpeg isn't installed yet")
+                gp = gp2rs.GPSong(gp_path)
+                tracks = [i for i in range(len(gp.tracks)) if gp.track_kind(i)]
+                an = truetune.analyze(audio, ff)
+                tune = truetune.detect(audio, gp, tracks, ff, log=log, align=(off, sc), analysis=an)
+            except Exception as ex:
+                log(f"  [tuning] check skipped: {ex}")
+
+            def _done():
+                _align["busy"] = False
+                _align["done"].set()
+                if (vars_["gp"].get(), vars_["audio"].get()) != key:
+                    return
+                if tune:
+                    vars_["pitch"].set(f"{tune['a4']:.2f}")
+                    vars_["tune_shift"].set(str(int(tune["shift"])))
+                    tune_status_var.set(_tune_text(tune))
+                else:
+                    tune_status_var.set("Couldn't check the tuning - the chart uses A440 and the tab's tuning.")
+            root.after(0, _done)
+        threading.Thread(target=_work, daemon=True).start()
+
     def _tune_text(tune):
         cents, a4, k = tune["cents"], tune["a4"], tune["shift"]
         if cents:
@@ -4656,6 +4997,8 @@ def run_gui():
         _where = (f"bar 1 at {nv:.2f}s" if nv >= 0 else
                   f"bar 1 {-nv:.2f}s before the recording starts")
         align_status_var.set(f"✓ Lined up automatically: {_where}{extra} ({q}).")
+        if _notes_bg[0] is not None:
+            root.after(1500, _notes_bg[0])
         # The chords in the recording vs the tab's, once lined up: on 334
         # official songs 99% score 0.30 or more; a different song scores less.
         try:
@@ -5316,6 +5659,143 @@ def run_gui():
                         font=("Segoe UI", 10)),
                fg="fg", bg="surface").pack(padx=28, pady=28, anchor="w")
 
+    # PAGE: CHART EDITOR (chart_editor.py) - what the app decided for this tab
+    # (sections, automatic fixes) and where to overrule it
+    editor_page = styled(tk.Frame(page_container), bg="surface"); pages["editor"] = editor_page
+
+    def _editor_opts():
+        return SimpleNamespace(
+            gp_path=vars_["gp"].get(), lyrics_path=vars_["lyrics"].get(),
+            leadin=float(vars_["leadin"].get() or 0), bpm_factor=float(vars_["bpm_factor"].get() or 1.0),
+            lrc_offset=float(vars_["lrc_offset"].get() or 0.0),
+            tune_shift=int(float(vars_["tune_shift"].get() or 0)),
+            fhp_power_chords=_sv.get("fhp_power_chords", ""),
+            fill_lead_rests=_sv.get("fill_lead_rests", True),
+            lyric_font=bool(_sv.get("lyric_font", False)),
+            section_overrides=_sv.get("sections"), fixes_off=list(_sv.get("fixes_off") or []),
+            fixes_on=list(_sv.get("fixes_on") or []), audio_path=vars_["audio"].get(),
+            tracks=[{"index": r["index"], "include": r["var_include"].get(), "arr": r["var_arr"].get()}
+                    for r in track_rows])
+
+    def _editor_tab_key():
+        _g = vars_["gp"].get().strip()
+        if not _g or not os.path.isfile(_g) or not track_rows:
+            return None
+        return (_g, tuple((r["index"], r["var_include"].get(), r["var_arr"].get()) for r in track_rows),
+                vars_["leadin"].get(), vars_["bpm_factor"].get(), vars_["lyrics"].get())
+
+    def _editor_note_state():
+        """(state, text, button label or None) for the Editor's note-check line."""
+        if notecheck is None:
+            return "off", "The note check isn't part of this build of the app.", None
+        _a = vars_["audio"].get().strip()
+        if not _a or not os.path.isfile(_a):
+            return "wait", "Notes are checked against the recording once the audio is loaded.", None
+        try:
+            if note_check(_editor_opts(), log, run=False) is not None:
+                return "done", "The notes below were checked against the recording.", "Listen again"
+            if notecheck.stems_ready(_a, _notecheck_dir()):
+                return "ready", "The recording is split into instruments - ready to compare.", "Check the notes"
+            _es = notecheck.engine_state()
+        except Exception as _e:
+            return "off", f"Note check unavailable: {_e}", None
+        if _es == "ready":
+            return "ready", ("Not checked against the recording yet (takes a few minutes the first "
+                             "time for a song)."), "Check the notes against the recording"
+        if _es == "missing":
+            return "setup", ("To check the notes against the recording, RS Studio needs its listening "
+                             "engine: a one-time download of about 1 GB."), "Set up the note check"
+        return "off", "The note check needs Python 3.10-3.13 installed on this PC (python.org).", None
+
+    def _editor_note_run(done):
+        """Set the engine up if needed, split the recording, compare - in the
+        background; done() is called on the main thread afterwards."""
+        _o = _editor_opts()
+        def _work():
+            try:
+                if notecheck.engine_state() == "missing" and not notecheck.stems_ready(_o.audio_path, _notecheck_dir()):
+                    notecheck.install_engine(log)
+                # "Listen again": drop the saved comparison (the split recording is kept)
+                try:
+                    os.remove(os.path.join(_notecheck_dir(), "check_" + notecheck.audio_key(_o.audio_path) + ".json"))
+                except OSError:
+                    pass
+                note_check(_o, log)
+            except Exception as _e:
+                log(f"  [notes] check failed: {_e}")
+            root.after(0, done)
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _notes_bg_start():
+        """After the line-up: compare in the background when it costs nothing
+        to start (engine there or recording already split)."""
+        if notecheck is None or not track_rows:
+            return
+        try:
+            _o = _editor_opts()
+            if not _o.audio_path or not os.path.isfile(_o.audio_path):
+                return
+        except Exception:
+            return
+        def _work():
+            try:
+                if note_check(_o, log, run=False) is not None:
+                    return
+                if notecheck.stems_ready(_o.audio_path, _notecheck_dir()) or notecheck.engine_state() == "ready":
+                    note_check(_o, log)
+            except Exception as _e:
+                log(f"  [notes] background check skipped: {_e}")
+        threading.Thread(target=_work, daemon=True).start()
+    _notes_bg[0] = _notes_bg_start
+
+    def _editor_save(sections, fixes_off, fixes_on=()):
+        """Keep the Editor page's choices for this tab: in memory for the next
+        build and in '<tab name>.rsstudio.json' next to the tab (other things
+        in that file are left alone)."""
+        _g = vars_["gp"].get().strip()
+        pf = os.path.splitext(_g)[0] + ".rsstudio.json"
+        d = {}
+        if os.path.isfile(pf):
+            with open(pf, encoding="utf-8-sig") as _f:
+                d = json.load(_f)
+            if not isinstance(d, dict):
+                raise ValueError(f"{os.path.basename(pf)} isn't a project file")
+        for _k, _v in (("sections", sections), ("fixes_off", list(fixes_off or [])),
+                       ("fixes_on", list(fixes_on or []))):
+            if _v:
+                d[_k] = _v
+            else:
+                d.pop(_k, None)
+        if d or os.path.isfile(pf):
+            _txt = json.dumps(d, indent=2, ensure_ascii=False)
+            # one section per line: [5, "verse"]
+            _txt = re.sub(r'\[\s+(-?\d+),\s+("[^"\n]*")\s+\]', r'[\1, \2]', _txt)
+            with open(pf, "w", encoding="utf-8") as _f:
+                _f.write(_txt + "\n")
+        _sv["sections"] = sections or None
+        _sv["fixes_off"] = list(fixes_off or [])
+        _sv["fixes_on"] = list(fixes_on or [])
+        return os.path.basename(pf)
+
+    if chart_editor is not None:
+        try:
+            _editor_api[0] = chart_editor.build_editor_tab(editor_page, {
+                "tk": tk, "ttk": ttk, "COL": COL, "styled": styled, "make_card": make_card,
+                "page_header": page_header, "GlassButton": GlassButton, "root": root, "log": log,
+                "section_names": gp2rs.SECTION_NAMES, "tab_key": _editor_tab_key,
+                "compute": lambda: chart_review(_editor_opts(), log),
+                "save_overrides": _editor_save,
+                "note_state": _editor_note_state, "note_run": _editor_note_run,
+                "refresh_theme": lambda: refresh_theme(root, ttk),
+            })
+        except Exception as _ee:
+            styled(tk.Label(editor_page, text=f"The Chart Editor failed to load:\n{_ee}",
+                            font=("Segoe UI", 10), justify="left"),
+                   fg="fg", bg="surface").pack(padx=28, pady=28, anchor="w")
+    else:
+        styled(tk.Label(editor_page, text="chart_editor.py not found next to the app.",
+                        font=("Segoe UI", 10)), fg="fg", bg="surface").pack(padx=28, pady=28, anchor="w")
+
     help_page = styled(tk.Frame(page_container), bg="surface"); pages["help"] = help_page
     page_header(help_page, "How to Use RS Studio")
 
@@ -5408,6 +5888,17 @@ def run_gui():
         "• Arrangements — check which tracks are set to Lead, Rhythm, or Bass. Uncheck any you don't want.",
         "• Tones — 'Auto' listens to the recording and looks at how each part is played, decides clean / overdrive / distortion / acoustic, and borrows the whole tone (amp, cab, pedals, knobs) from the most alike official Rocksmith part. Lead parts with a solo also get that song's solo tone for each solo. The sidebar and the Tone page show what was picked; choose a preset to override it.",
         "• Output Folder — where project files are saved.",
+    ])
+
+    _help_section("Step 4b — Check the Chart (Editor)", [
+        "RS Studio decides some things about the chart for you. The Editor page shows them and lets you overrule them:",
+        "",
+        "• Sections — the parts of the song (intro, verse, chorus...) and the bar each one starts on. They come from the tab's section markers; a tab without markers gets sections worked out from the music, so check those against the song. Change a name, move a bar, add or remove a section, then Save changes.",
+        "• Notes — RS Studio splits the recording into instruments and listens to the bass and the guitars on their own. Where they clearly play something other than the tab (a wrong note, a note that isn't played, a note the tab left out) the chart is corrected; chords no hand can hold are fixed too. Every change is listed with a tick box - untick it to keep the tab as written. Less certain findings are listed as suggestions, off until you tick them.",
+        "• The first check of a song takes a few minutes (the split is kept afterwards). It needs a one-time download of the listening engine (about 1 GB): press 'Set up the note check' on the Editor page.",
+        "• Your changes are saved next to the tab ('<tab name>.rsstudio.json') and used for every build. 'Back to automatic' drops your sections again.",
+        "• After a build, the Log lists what a CustomsForge reviewer would still flag ([standards] lines).",
+        "• Reference charts: put .psarc files of charts you trust (contest winners, reviewers' charts) in an 'examples' folder next to your tab. Every build is compared with them and the Log lists where your chart does something they don't ([reference] lines, with example times). Add or remove charts any time - the app re-learns on the next build.",
     ])
 
     _help_section("Step 5 — Tune Timing (Sync & Verify)", [
@@ -7269,6 +7760,11 @@ def run_gui():
         vars_["version"].set("1.0")
         try: sv_lrc_val_var.set("+0.00")
         except Exception: pass
+        _sv["fhp_power_chords"] = ""
+        _sv["fill_lead_rests"] = True
+        _sv["lyric_font"] = False
+        _sv["reference_dir"] = ""
+        _sv["sections"] = None; _sv["fixes_off"] = []; _sv["fixes_on"] = []
         for _k, _v in (("song_key", ""), ("lrc_dur", {}), ("track_leadins", {}), ("offset", 0.0),
                        ("lrc", []), ("_loaded_key", None), ("wt", None), ("wt_key", None)):
             _sv[_k] = _v
@@ -7295,6 +7791,48 @@ def run_gui():
             return None
         d["_path"] = pf
         return d
+
+    def _apply_project_timing(d):
+        """A line-up pinned in the project file ("leadin": bar 1 in seconds,
+        optional "bpm_factor") wins over the automatic one and over the recent
+        list, and "fhp_power_chords": "index" anchors one-finger power chords
+        on their own fret."""
+        _sv["fhp_power_chords"] = str(d.get("fhp_power_chords", "") or "").strip().lower()
+        # "fill_lead_rests": false keeps a Lead part silent where the lead guitar rests
+        _sv["fill_lead_rests"] = d.get("fill_lead_rests", True) is not False
+        _sv["lyric_font"] = d.get("lyric_font", False) is True
+        # charts to compare with: "reference_charts": a folder (full, or next to the project file)
+        _rc = str(d.get("reference_charts", "") or "").strip()
+        if _rc and not os.path.isabs(_rc) and d.get("_path"):
+            _rc = os.path.normpath(os.path.join(os.path.dirname(d["_path"]), _rc))
+        _sv["reference_dir"] = _rc
+        # Chart Editor choices: sections set by hand, automatic fixes switched off
+        try:
+            _secs = [[int(_b), str(_n)] for _b, _n in (d.get("sections") or [])]
+        except Exception:
+            _secs = []
+            log("  [project] ⚠ \"sections\" should be a list of [bar, name] - using the automatic sections")
+        _sv["sections"] = _secs or None
+        _sv["fixes_off"] = [str(_x) for _x in (d.get("fixes_off") or []) if isinstance(_x, (str, int))]
+        _sv["fixes_on"] = [str(_x) for _x in (d.get("fixes_on") or []) if isinstance(_x, (str, int))]
+        if _sv["sections"]:
+            log(f"  [project] {len(_sv['sections'])} sections set by hand (Editor page)")
+        if d.get("leadin") in (None, ""):
+            return
+        try:
+            ld = float(d["leadin"])
+            bf = float(d.get("bpm_factor", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            log(f"  [project] ⚠ leadin {d.get('leadin')!r} isn't a number - using the automatic line-up")
+            return
+        vars_["leadin"].set(f"{ld:.3f}")
+        vars_["bpm_factor"].set(f"{bf:.4f}")
+        _align["key"] = (vars_["gp"].get(), vars_["audio"].get())
+        align_status_var.set(f"✓ Using the line-up pinned in the project file (bar 1 at {ld:.3f}s).")
+        if _notes_bg[0] is not None:
+            root.after(2500, _notes_bg[0])
+        root.after(400, lambda: _tune_only(ld, bf))
+        log(f"  [project] line-up pinned: bar 1 at {ld:.3f}s" + (f", tempo x{bf:.4f}" if abs(bf - 1) > 1e-6 else ""))
 
     def _apply_project_file(d):
         base = os.path.dirname(d["_path"])
@@ -7324,6 +7862,7 @@ def run_gui():
             f"version {vars_['version'].get()}")
         for m in missing:
             log(f"  [project] ⚠ not found, so it'll be fetched instead - {m}")
+        _apply_project_timing(d)
 
     def load_gp(path, _keep_media=False):
         path = _maybe_convert_gp(path)
@@ -7666,6 +8205,13 @@ def run_gui():
                     bpm_factor    = float(vars_["bpm_factor"].get() or 1.0),
                     lrc_offset    = float(vars_["lrc_offset"].get() or 0.0),
                     song_folder   = _sv.get("song_key", ""),
+                    fhp_power_chords = _sv.get("fhp_power_chords", ""),
+                    fill_lead_rests = _sv.get("fill_lead_rests", True),
+                    lyric_font = bool(_sv.get("lyric_font", False)),
+                    reference_dir = _sv.get("reference_dir", ""),
+                    section_overrides = _sv.get("sections"),
+                    fixes_off     = list(_sv.get("fixes_off") or []),
+                    fixes_on      = list(_sv.get("fixes_on") or []),
                     make_psarc    = bool(psarc_var.get()),
                     charter       = vars_["charter"].get().strip(),
                     version       = vars_["version"].get().strip() or "1.0",
@@ -7691,8 +8237,31 @@ def run_gui():
                         if os.path.abspath(_psarc_src) != os.path.abspath(_psarc_dest):
                             shutil.copy2(_psarc_src, _psarc_dest)
                         root.after(0, lambda d=_psarc_dest: log(f"  [psarc] Copied to: {d}"))
+                        # the copy is there: the previous version's copy goes
+                        _remove_old_versions(o, [_psarc_dest_dir],
+                                             lambda m: root.after(0, lambda m=m: log(m)))
                     except Exception as _ce:
                         root.after(0, lambda e=_ce: log(f"  [psarc] Copy failed: {e}"))
+                _built_ver = str((result or {}).get("version") or "").strip()
+                if _built_ver and _built_ver != (vars_["version"].get().strip() or "1.0"):
+                    def _show_ver(v=_built_ver, g=vars_["gp"].get().strip()):
+                        vars_["version"].set(v)
+                        try:                      # the project file next to the tab follows
+                            _pf = os.path.splitext(g)[0] + ".rsstudio.json"
+                            if os.path.isfile(_pf):
+                                with open(_pf, encoding="utf-8-sig") as _f:
+                                    _d = json.load(_f)
+                                if isinstance(_d, dict) and str(_d.get("version", "")).strip():
+                                    _d["version"] = v
+                                    _txt = json.dumps(_d, indent=2, ensure_ascii=False)
+                                    _txt = re.sub(r'\[\s+(-?\d+),\s+("[^"\n]*")\s+\]', r'[\1, \2]', _txt)
+                                    with open(_pf, "w", encoding="utf-8") as _f:
+                                        _f.write(_txt + "\n")
+                        except Exception as _ve:
+                            log(f"  [project] couldn't write version {v} to the project file: {_ve}")
+                    _ev_ver = threading.Event()
+                    root.after(0, lambda: (_show_ver(), _ev_ver.set()))
+                    _ev_ver.wait(5)
                 _save_project_to_history(
                     vars_["title"].get(), vars_["artist"].get(), vars_["gp"].get(),
                     _psarc_src or None, vars_["art"].get() or None)

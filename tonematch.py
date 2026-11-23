@@ -265,7 +265,18 @@ def choose(parts, song_vec, exclude=None):
                               exclude)
             if e2 is not None and d2 <= 1.25 * d:
                 e = e2
-        out[pid] = {"family": fam, "confidence": conf, "probs": probs, "main": _tone(e["main"]),
+        # the closest tone of each other kind, for parts of the song where the
+        # guitar's sound changes (clean verse, distorted chorus)
+        alts = {}
+        for fam2 in probs:
+            if fam2 == fam:
+                continue
+            e3, _d3 = _nearest("guitar", z, lambda e: e["part"] == part and e["fam"] == fam2, exclude)
+            if e3 is None:
+                e3, _d3 = _nearest("guitar", z, lambda e: e["fam"] == fam2, exclude)
+            if e3 is not None:
+                alts[fam2] = _tone(e3["main"])
+        out[pid] = {"family": fam, "confidence": conf, "probs": probs, "alts": alts, "main": _tone(e["main"]),
                     "solo": _tone(e["solo"]) if (e.get("solo") and p.get("has_solo") and part == "lead") else None,
                     "donor": f"{e['title']} - {e['artist']}"}
     return out

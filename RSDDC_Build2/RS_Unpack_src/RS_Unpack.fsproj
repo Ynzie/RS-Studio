@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>RS_Unpack</AssemblyName>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <UseAppHost>true</UseAppHost>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="Rocksmith2014.PSARC"><HintPath>..\Rocksmith2014.PSARC.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Rocksmith2014.SNG"><HintPath>..\Rocksmith2014.SNG.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Rocksmith2014.Common"><HintPath>..\Rocksmith2014.Common.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Rocksmith2014.XML"><HintPath>..\Rocksmith2014.XML.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Rocksmith2014.Conversion"><HintPath>..\Rocksmith2014.Conversion.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Rocksmith2014.FSharpExtensions"><HintPath>..\Rocksmith2014.FSharpExtensions.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Microsoft.IO.RecyclableMemoryStream"><HintPath>..\Microsoft.IO.RecyclableMemoryStream.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="FSharp.Core"><HintPath>..\FSharp.Core.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+  <PropertyGroup><DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference></PropertyGroup>
+</Project>

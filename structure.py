@@ -187,7 +187,7 @@ def _norm_line(s):
     return "".join(ch for ch in (s or "").lower() if ch.isalnum() or ch == " ").strip()
 
 
-def name_blocks(blocks, gid, bars, ends, lines, density, lead_density=None):
+def name_blocks(blocks, gid, bars, ends, lines, density, lead_density=None, loud=None):
     """Name every block. density[b] = notes this arrangement plays in bar b;
     lead_density, if given, is the lead guitar's (for spotting solos)."""
     nb = len(blocks)
@@ -218,6 +218,47 @@ def name_blocks(blocks, gid, bars, ends, lines, density, lead_density=None):
     for i in range(nb):
         if sung[i]:
             kind[i] = "chorus" if rep_lines[i] / sung[i] >= 0.5 else "verse"
+    # No words to go by (the lines are only "someone is singing here", heard
+    # in the recording): the sung music that comes back and is loudest is the
+    # chorus, the rest of the singing is verse.
+    if any(sung) and not any(rep_lines) and not any(_norm_line(x[2]) for x in lines):
+        # sung = the singing fills a fair part of the block (a stray shout or
+        # a breath in the vocal track doesn't make a verse)
+        for i in range(nb):
+            cover = sum(max(0.0, min(e, t1[i]) - max(s_, t0[i])) for s_, e, _x in lines)
+            sung[i] = 1 if cover >= 0.35 * max(1e-6, t1[i] - t0[i]) else 0
+        was = list(sung)                   # a short sung block far from any other: a voice, not a verse
+        for i in range(nb):
+            if was[i] and blocks[i][1] - blocks[i][0] <= 4 \
+                    and not any(was[j] for j in (i - 2, i - 1, i + 1, i + 2) if 0 <= j < nb):
+                sung[i] = 0
+        for i in range(nb):
+            kind[i] = "verse" if sung[i] else None
+        first_sung = next((i for i in range(nb) if sung[i]), None)
+        last_sung = max((i for i in range(nb) if sung[i]), default=None)
+    if any(sung) and not any(rep_lines):
+        ch_g, ch_score = None, None
+        sung_groups = {g for i, g in enumerate(gid) if sung[i]}
+        for g in sung_groups:
+            ix = [i for i in groups[g] if sung[i]]
+            if len(ix) < 2:
+                continue
+            if loud is not None:
+                sc = sum(loud(t0[i], t1[i]) for i in ix) / len(ix)
+            else:
+                sc = sum(plays[i] / max(1, blocks[i][1] - blocks[i][0]) for i in ix) / len(ix)
+            if ch_score is None or sc > ch_score:
+                ch_g, ch_score = g, sc
+        if ch_g is not None and len(sung_groups) > 1:
+            for i in range(nb):
+                if sung[i]:
+                    kind[i] = "chorus" if gid[i] == ch_g else "verse"
+        # a short gap in the singing inside a verse or chorus is still that part
+        if not any(_norm_line(x[2]) for x in lines):
+            for i in range(1, nb - 1):
+                if kind[i] is None and kind[i - 1] and kind[i + 1] and blocks[i][1] - blocks[i][0] <= 4 \
+                        and (kind[i - 1] == kind[i + 1] or (kind[i - 1] == "verse" and kind[i + 1] == "chorus")):
+                    kind[i] = kind[i - 1]
     # make each group of identical music agree (majority of its sung blocks)
     for g, ix in groups.items():
         ks = [kind[i] for i in ix if kind[i]]

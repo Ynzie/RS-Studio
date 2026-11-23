@@ -54,8 +54,14 @@ The bundled DLC Builder packer (`RSDDC_Build2`) generates beginner/intermediate/
 **One-click PSARC build**
 Packages everything (arrangement XMLs, vocals XML, audio, album art, dynamic difficulty) into a `.psarc` ready to drop into your Rocksmith DLC folder, using the bundled `RSDDC_Build2` packer. If your audio isn't already a `.wem`, RS Studio converts it for you — using a modern Wwise install (2019/2021/2022/2023) if you have one, via the bundled Wwise project templates.
 
-**Slopsmith integration**
-The **Slopsmith** tab launches Slopsmith Desktop and embeds it right inside RS Studio for checking your chart on a 3D highway. Running Slopsmith in Docker instead? Enter its URL on the same tab to test the connection or open it in your browser.
+**Bad-tab warning**
+With audio loaded, every build checks each part of the tab against its instrument in the recording and says so in the Log: a good match, a tab written in a different key or tuning (and by how many semitones), or a part that isn't what's played on the recording at all - so you know to look for a better tab before charting it.
+
+**Charter's rules too**
+After every build the Log also runs the extra rules from [Charter](https://github.com/Lordszynencja/Charter) (the chart editor) that DLC Builder doesn't have - notes outside the hand position, slides that aren't linked, notes ringing into the next phrase, and more.
+
+**Custom lyric font (optional)**
+Songs with non-English characters get their own lyric font automatically. To use one for plain English lyrics as well (tighter letter spacing than Rocksmith's built-in font), add `"lyric_font": true` to the song's `.rsstudio.json` project file.
 
 **Themeable UI**
 ClipVault's look: six themes (Cotton Candy, Royal Purple, Crimson, Toxic Green, Deep Blue, Lime) plus your own accent colour, picked on the Theme page and saved between sessions.
@@ -231,7 +237,7 @@ If pdf2gp couldn't OCR a tempo mark off the PDF, it defaults to 120 BPM and logs
 
 ## Credits
 
-Built on top of the [Custom Song Toolkit](https://github.com/rscustom/rocksmith-custom-song-toolkit) ecosystem and the incredible work of the Rocksmith modding community.
+Songs are built with the [Rocksmith2014.NET](https://github.com/iminashi/Rocksmith2014.NET) libraries (the code behind [DLC Builder](https://github.com/iminashi/Rocksmith2014.NET/releases)), thanks to the incredible work of the Rocksmith modding community. RS Studio does not use the old Custom Song Toolkit.
 
 AI transcription powered by [OpenAI Whisper](https://github.com/openai/whisper) via [faster-whisper](https://github.com/guillaumekln/faster-whisper) / [stable-ts](https://github.com/jianfch/stable-ts).
 

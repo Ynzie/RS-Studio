@@ -15,7 +15,6 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
-!/RS STUDIO.spec
 !/build_exe.bat
 !/_build_helper.py
 
@@ -43,6 +42,10 @@
 !/chord_names.py
 !/chord_names_data.json
 !/cf_check.py
+!/cf_standards.py
+!/chart_editor.py
+!/notecheck.py
+!/reference_charts.py
 !/official_songs.json
 !/wiki_art.py
 !/lyric_fa.py

@@ -139,6 +139,22 @@ def convert_song(song, out_path):
             ts="%d/%d"%(hdr.timeSignature.numerator, hdr.timeSignature.denominator.value)
             mk=getattr(hdr,"marker",None)
             if mk and getattr(mk,"title",None): sect='<Section><Text>%s</Text></Section>'%_esc(mk.title)
+            # repeat signs, 1st/2nd endings and D.C./D.S./coda/fine marks,
+            # so the converter plays the song in the right order
+            rc=getattr(hdr,"repeatClose",-1)
+            if getattr(hdr,"isRepeatOpen",False) or rc>-1:
+                sect+='<Repeat start="%s" end="%s" count="%d"/>'%(
+                    "true" if hdr.isRepeatOpen else "false",
+                    "true" if rc>-1 else "false", rc+1 if rc>-1 else 0)
+            alt=getattr(hdr,"repeatAlternative",0) or 0
+            if alt:
+                sect+='<AlternateEndings>%s</AlternateEndings>'%" ".join(str(k+1) for k in range(8) if alt>>k&1)
+            dirs=""
+            for attr,tag in (("direction","Target"),("fromDirection","Jump")):
+                sign=getattr(hdr,attr,None)
+                if sign is not None and getattr(sign,"name",""):
+                    dirs+='<%s>%s</%s>'%(tag,sign.name.title().replace(" ",""),tag)
+            if dirs: sect+='<Directions>%s</Directions>'%dirs
         ref=" ".join(str(bar_grid[(ti,mi)]) for ti in range(len(song.tracks)))
         masterbars.append('<MasterBar><Time>%s</Time>%s<Bars>%s</Bars></MasterBar>'%(ts,sect,ref))
 

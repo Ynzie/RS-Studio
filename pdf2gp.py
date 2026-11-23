@@ -48,10 +48,30 @@ def extract_strips(pdf_path):
             pil = img.as_pil_image().convert('L')
             arr = np.array(pil)
             items.append((name, arr))
-        # reading order = order in resource dict (UG prints emit top-down)
+        # Reading order = top to bottom on the page. The resource dict comes
+        # back sorted by NAME ("X10" before "X5"), which shuffled the systems
+        # of any page whose image numbers cross a power of ten.
+        try:
+            order = _strip_order(pdf_path, pi)
+            rank = {('/' + nm): k for k, nm in enumerate(order)}
+            if all(name in rank for name, _a in items):
+                items.sort(key=lambda it: rank[it[0]])
+        except Exception:
+            pass
         for name, arr in items:
             strips.append(arr)
     return strips
+
+
+_PLUMBER = {}
+
+
+def _strip_order(pdf_path, page_index):
+    """Image names of one page, top to bottom (then left to right)."""
+    if pdf_path not in _PLUMBER:
+        with pdfplumber.open(pdf_path) as pdf:
+            _PLUMBER[pdf_path] = [[(im['top'], im['x0'], im['name']) for im in pg.images] for pg in pdf.pages]
+    return [nm for _t, _x, nm in sorted(_PLUMBER[pdf_path][page_index])]
 
 
 def extract_meta(pdf_path):
@@ -76,19 +96,26 @@ def tuning_to_midi(names):
     if not names:
         names = ['E', 'A', 'D', 'G']
     n = len(names)
-    first_pc = NOTE_PC[names[0][0]] + (1 if '#' in names[0] else 0) - (1 if 'b' in names[0] else 0)
-    base = 23 if n <= 5 else 40          # bass B0 region / guitar E2 region
-    midi0 = base
-    while midi0 % 12 != first_pc % 12:
-        midi0 += 1
-    out = [midi0]
-    for nm in names[1:]:
-        pc = NOTE_PC[nm[0]] + (1 if '#' in nm else 0) - (1 if 'b' in nm else 0)
-        m = out[-1] + 1
-        while m % 12 != pc % 12:
-            m += 1
-        out.append(m)
-    return out
+    pcs = [(NOTE_PC[nm[0]] + (1 if '#' in nm else 0) - (1 if 'b' in nm else 0)) % 12 for nm in names]
+    # The printed tuning has no octaves. Strings go up from the lowest one, so
+    # each low note fixes the rest - pick the one that puts the top string
+    # closest to where that instrument's top string normally is (a guitar's
+    # E4, a bass's G2). Starting from the low string alone put a guitar tuned
+    # down to a low A (A E A D G B) a whole octave too high.
+    top_std = 43 if n <= 5 else 64
+    best = None
+    for midi0 in range(12, 60):
+        if midi0 % 12 != pcs[0]:
+            continue
+        out = [midi0]
+        for pc in pcs[1:]:
+            m = out[-1] + 1
+            while m % 12 != pc:
+                m += 1
+            out.append(m)
+        if best is None or abs(out[-1] - top_std) < abs(best[-1] - top_std):
+            best = out
+    return best
 
 
 # ---------------------------------------------------------------- OCR utils
@@ -182,8 +209,91 @@ def find_text_rows(bw, y_from, y_to, min_comps=2):
     return sorted(out)
 
 
+def _bar_numbers(img, lines, bars, sp):
+    """The printed measure number over each barline (None where unreadable)."""
+    out = []
+    y1 = int(lines[0]) - 2
+    y0 = max(0, int(lines[0] - sp * 1.3))
+    h, w = img.shape
+    for b in bars:
+        x0 = max(0, int(b - sp * 1.6))
+        x1 = min(w, int(b + sp * 2.2))
+        crop = img[y0:y1, x0:x1]
+        ink = crop < 140
+        if crop.size == 0 or ink.sum() < 6:
+            out.append(None)
+            continue
+        cols = np.where(ink.any(axis=0))[0]
+        bx = int(b) - x0
+        groups, cur = [], [cols[0]]
+        for c in cols[1:]:
+            if c - cur[-1] <= max(3, sp * 0.35):
+                cur.append(c)
+            else:
+                groups.append(cur)
+                cur = [c]
+        groups.append(cur)
+
+        def _d(G):
+            return 0 if G[0] - 2 <= bx <= G[-1] + 2 else min(abs(G[0] - bx), abs(G[-1] - bx))
+        g = min(groups, key=_d)
+        if _d(g) > sp * 1.2 or x0 + g[0] <= 1:      # nothing near, or cut off at the edge
+            out.append(None)
+            continue
+        rows = np.where(ink[:, g[0]:g[-1] + 1].any(axis=1))[0]
+        tight = crop[rows[0]:rows[-1] + 1, g[0]:g[-1] + 1]
+        tight = cv2.copyMakeBorder(tight, 6, 6, 6, 6, cv2.BORDER_CONSTANT, value=255)
+        t = ocr_region(tight, psm=7, whitelist='0123456789').strip()
+        out.append(int(t) if re.fullmatch(r'\d{1,3}', t) else None)
+    return out
+
+
+def number_measures(measures):
+    """Place every measure at its printed bar number -> {number: measure}.
+    A number is trusted when it moves forward and the next readable number
+    agrees; gaps between trusted numbers are rests (multi-bar rests), and
+    measures with no readable number follow on from the one before."""
+    real = [m for m in measures if not m.get('filler')]
+    nums = [m.get('num') for m in real]
+    out = {}
+    last = 0
+    for i, m in enumerate(real):
+        n = nums[i]
+        nxt = next((nums[j] for j in range(i + 1, len(real)) if nums[j] is not None), None)
+        ok = (n is not None and n > last and n - last <= 64
+              and (nxt is None or nxt > n))
+        if ok and n != last + 1:
+            # a jump: only believe it when the next number confirms it, or
+            # the measure before was a multi-bar rest
+            prev_rest = i > 0 and not real[i - 1]['events']
+            conf = (i + 1 < len(real) and nums[i + 1] == n + 1) or prev_rest
+            ok = conf
+        num = n if ok else last + 1
+        # an unreadable number right after a multi-bar rest: use its count
+        if not ok and n is None:
+            k = measures.index(m)
+            fill = 0
+            j = k - 1
+            while j >= 0 and measures[j].get('filler'):
+                fill += 1
+                j -= 1
+            num = last + 1 + fill
+        out[num] = m
+        last = num
+    # a multi-bar rest at the very end: its bars still count
+    k = len(measures) - 1
+    tail = 0
+    while k >= 0 and measures[k].get('filler'):
+        tail += 1
+        k -= 1
+    for i in range(tail):
+        out[last + 1 + i] = {'sig': measures[-1].get('sig'), 'events': [], 'section': None,
+                             'strip': None, 'tempo': None, 'num': None}
+    return out
+
+
 # ---------------------------------------------------------------- strip rec
-def recognize_strip(arr):
+def recognize_strip(arr, first=False):
     """Full recognition of one system strip -> dict."""
     img = arr
     _, bw = cv2.threshold(img, 200, 1, cv2.THRESH_BINARY_INV)
@@ -193,6 +303,37 @@ def recognize_strip(arr):
     sp = (lines[-1] - lines[0]) / (len(lines) - 1)
     bars = [b[0] for b in staffdet.find_barlines(bw, lines, ext)]
     notes, graces = tabrec.extract_notes(img, bw, lines)
+    # the "TAB" clef at the start of the first line: its letters aren't notes
+    try:
+        _cx = int(bars[0] + sp * 2.2) if bars else int(sp * 2.2)
+        _clef = bw[int(lines[0]):int(lines[-1]) + 1, int(bars[0] if bars else 0) + 3:_cx]
+        if first and _clef.size and _clef.sum() > sp * sp * 1.2:
+            _rows = np.where(_clef.any(axis=1))[0]
+            if len(_rows) and _rows[-1] - _rows[0] > (lines[-1] - lines[0]) * 0.6:
+                notes = [n for n in notes if n['xc'] > _cx]
+    except Exception:
+        pass
+    # a tied chord is drawn inside one tall pair of brackets "( 7 7 5 )"
+    # instead of a bracket round each fret: every note inside is tied
+    try:
+        cols_ = {}
+        for n_ in notes:
+            cols_.setdefault(int(round(n_['xc'] / 6.0)), []).append(n_)
+        for grp in cols_.values():
+            if len(grp) < 2 or all(n_.get('tie') for n_ in grp):
+                continue
+            ys = [lines[min(len(lines) - 1, max(0, n_['string'] - 1))] for n_ in grp]
+            ya, yb = int(min(ys) - sp * 0.3), int(max(ys) + sp * 0.3)
+            xl = min(n_['x'] for n_ in grp)
+            win = bw[max(0, ya):yb + 1, max(0, int(xl - sp * 0.8)):max(1, int(xl - 1))]
+            if win.size == 0:
+                continue
+            run = win.any(axis=1).mean()
+            if run >= 0.8:
+                for n_ in grp:
+                    n_['tie'] = True
+    except Exception:
+        pass
     nxs = [n['xc'] for n in notes]
     stems = tabrec.find_stems(bw, lines, nxs)
     stems = [s for s in stems
@@ -203,6 +344,122 @@ def recognize_strip(arr):
 
     h, w = bw.shape
     y_top, y_bot = int(lines[0]), int(lines[-1])
+
+    # ---- multi-bar rests: a thick bar across the middle of an empty measure
+    # with the number of bars printed above the staff
+    multirests = []
+    try:
+        thick = max(3, int(round(sp * 0.25)))
+        band = bw[y_top + 2:y_bot - 1, :]
+        for bi in range(len(bars) - 1):
+            x0, x1 = int(bars[bi]) + 3, int(bars[bi + 1]) - 3
+            if x1 - x0 < 30 or any(x0 <= nx < x1 for nx in nxs):
+                continue
+            col = band[:, x0:x1]
+            # columns where some run of dark pixels is thicker than a staff line
+            k = np.ones((thick, 1), np.uint8)
+            er = cv2.erode(col.astype(np.uint8), k)
+            # the longest unbroken stretch of the same thick rows (the TAB clef's
+            # letters are thick too, but short and broken)
+            rows_ = np.where(er.sum(axis=1) >= 25)[0]
+            if not len(rows_):
+                continue
+            on = er[rows_[len(rows_) // 2]] > 0
+            best_run, a_ = (0, 0), None
+            for xi, v in enumerate(list(on) + [False]):
+                if v and a_ is None:
+                    a_ = xi
+                elif not v and a_ is not None:
+                    if xi - a_ > best_run[1] - best_run[0]:
+                        best_run = (a_, xi)
+                    a_ = None
+            if best_run[1] - best_run[0] < 25:
+                continue                                   # no long thick bar
+            cx0, cx1 = x0 + best_run[0], x0 + best_run[1]
+            crop = img[max(0, y_top - int(sp * 1.75)):max(1, y_top - 2), max(0, cx0 - 4):min(w, cx1 + 4)]
+            # keep only the bold number: blank everything outside its columns
+            txt = ocr_region(crop, psm=7, whitelist='0123456789').strip()
+            m_ = re.search(r'\d{1,2}', txt)
+            cnt = int(m_.group(0)) if m_ else 0
+            if 2 <= cnt <= 64:
+                multirests.append(((cx0 + cx1) / 2.0, cnt))
+    except Exception:
+        multirests = []
+
+    # ---- printed bar numbers (the small numbers over each barline): they
+    # line the tracks of a song up bar for bar, and a barline that repeats the
+    # number before it was a false one (a bracket, a tie)
+    barnums = []
+    try:
+        barnums = _bar_numbers(img, lines, bars, sp)
+        keep = [0]
+        for bi in range(1, len(bars)):
+            prev = barnums[keep[-1]]
+            if barnums[bi] is not None and prev is not None and barnums[bi] == prev \
+                    and bi < len(bars) - 1 and bars[bi] - bars[keep[-1]] < sp * 3:
+                continue          # (a misread number far from the last one is left to the numbering)
+            keep.append(bi)
+        bars = [bars[i] for i in keep]
+        barnums = [barnums[i] for i in keep]
+    except Exception:
+        barnums = [None] * len(bars)
+
+    # ---- tempo marks, each with where it sits (a tempo change can be in the
+    # middle of a line)
+    tempos = []
+    sections = []
+    try:
+        for (ry0, ry1) in find_text_rows(bw, 0, max(0, y_top - 4)):
+            cols = np.where(bw[max(0, ry0 - 2):ry1 + 2, :].any(axis=0))[0]
+            if not len(cols):
+                continue
+            groups, cur = [], [cols[0]]
+            for c in cols[1:]:
+                if c - cur[-1] <= sp * 1.2:
+                    cur.append(c)
+                else:
+                    groups.append(cur)
+                    cur = [c]
+            groups.append(cur)
+            for g in groups:
+                if g[-1] - g[0] < sp * 1.5 or g[-1] - g[0] > sp * 12:
+                    continue
+                crop = img[max(0, ry0 - 3):ry1 + 3, max(0, g[0] - 3):g[-1] + 4]
+                t_ = ocr_region(crop, psm=7).strip()
+                ms_ = re.search(r'(Post[- ]?Chorus|Pre[- ]?Chorus|Pre[- ]?Verse|Post[- ]?Verse|Intro|Verse|'
+                                r'Chorus|Bridge|Outro|Interlude|Instrumental|Breakdown|Refrain|Hook|Solo|Break)'
+                                r'\s*(\d*)', t_, re.I)
+                if ms_ and '=' not in t_:
+                    _nm = re.sub(r'(?i)^(pre|post)[- ]?', lambda q: q.group(1).title() + '-', ms_.group(1))
+                    _nm = _nm[:1].upper() + _nm[1:]
+                    if '-' in _nm:
+                        a_, b_ = _nm.split('-', 1)
+                        _nm = a_ + '-' + b_[:1].upper() + b_[1:].lower()
+                    else:
+                        _nm = _nm.title()
+                    sections.append((_nm + ((' ' + ms_.group(2)) if ms_.group(2) else ''),
+                                     (g[0] + g[-1]) / 2.0))
+                    continue
+                m_ = re.search(r'=\s*(\d{2,3})\b', t_)
+                if not m_:
+                    continue
+                bpm = int(m_.group(1))
+                # re-read just the digits right of the "="
+                tsv = ocr_region(crop, psm=7, tsv=True)
+                for line in tsv.splitlines()[1:]:
+                    f = line.split('\t')
+                    if len(f) >= 12 and '=' in f[11]:
+                        er = int((int(f[6]) + int(f[8])) / 4.0) - 16 // 4
+                        dc = crop[:, max(0, er):]
+                        dt = ocr_region(dc, psm=7, whitelist='0123456789').strip()
+                        dm = re.fullmatch(r'(\d{2,3})', dt)
+                        if dm:
+                            bpm = int(dm.group(1))
+                        break
+                if 30 <= bpm <= 300:
+                    tempos.append((int(g[0]), bpm))
+    except Exception:
+        pass
 
     # ---- above-staff text: section labels + tempo
     section, tempo = None, None
@@ -241,8 +498,8 @@ def recognize_strip(arr):
                           f'more reliable, so that is being used. Please still verify the '
                           f'BPM in RS Studio against what is printed on your PDF.')
                     tempo = int(dm.group(1))
-        ms = re.search(r'(Post[- ]?Chorus|Pre[- ]?Chorus|Intro|Verse|Chorus|Bridge|'
-                       r'Outro|Interlude|Solo|Break)\s*(\d*)',
+        ms = re.search(r'(Post[- ]?Chorus|Pre[- ]?Chorus|Pre[- ]?Verse|Post[- ]?Verse|Intro|Verse|Chorus|'
+                       r'Bridge|Outro|Interlude|Instrumental|Breakdown|Refrain|Hook|Solo|Break)\s*(\d*)',
                        txt, re.I)
         if ms:
             # x position: leftmost component in that row band
@@ -256,6 +513,10 @@ def recognize_strip(arr):
     lyr_from = int(y_bot + 2.6 * sp)
     lyrics = []
     rows = find_text_rows(bw, lyr_from, h, min_comps=3)
+    if not rows:
+        # a line where this part rests: no stems below the staff, so the
+        # lyrics sit right under it
+        rows = find_text_rows(bw, int(y_bot + 0.8 * sp), h, min_comps=3)
     if rows:
         ry0, ry1 = rows[-1]
         if ry1 - ry0 >= 6:
@@ -278,7 +539,8 @@ def recognize_strip(arr):
                     if t['text']:
                         lyrics.append(t)
 
-    return {'lines': lines, 'sp': sp, 'bars': bars, 'notes': notes, 'stems': stems,
+    return {'multirests': multirests, 'barnums': barnums, 'tempos': tempos, 'sections': sections,
+            'lines': lines, 'sp': sp, 'bars': bars, 'notes': notes, 'stems': stems,
             'tuplets': tuplets, 'rests': rests, 'sigs': sigs,
             'section': section, 'tempo': tempo, 'lyrics': lyrics, 'width': w}
 
@@ -356,14 +618,37 @@ def build_measures(strips_rec):
             if sig:
                 cur_sig = sig
             sec = None
-            if rec['section'] and x0 - 20 <= rec['section'][1] < x1:
-                sec = rec['section'][0]
-            if rec['section'] and bi == 0 and rec['section'][1] < bars[0] + 30:
-                sec = rec['section'][0]
+            if rec.get('sections'):
+                # a label is centred over the barline its section starts at
+                for _sn, _sx in rec['sections']:
+                    if min(range(len(bars) - 1), key=lambda k: abs(bars[k] - _sx)) == bi:
+                        sec = _sn
+            else:
+                if rec['section'] and x0 - 20 <= rec['section'][1] < x1:
+                    sec = rec['section'][0]
+                if rec['section'] and bi == 0 and rec['section'][1] < bars[0] + 30:
+                    sec = rec['section'][0]
+            _tp = None
+            if rec.get('tempos'):
+                for _tx, _bpm in rec['tempos']:
+                    # a mark sits over the start of its bar (a little left of it)
+                    if x0 - 25 <= _tx < x1 - 25 or (bi == 0 and _tx < x1 - 25):
+                        _tp = _bpm
+            elif first_in_strip:
+                _tp = rec['tempo']
+            _bn = rec.get('barnums') or []
             measures.append({'sig': cur_sig, 'events': mev, 'section': sec,
                              'x0': x0, 'x1': x1, 'strip': rec,
-                             'tempo': rec['tempo'] if first_in_strip else None})
+                             'num': _bn[bi] if bi < len(_bn) else None,
+                             'tempo': _tp})
             first_in_strip = False
+            # a multi-bar rest stands for that many empty measures
+            for _mx, _cnt in rec.get('multirests', ()):
+                if x0 <= _mx < x1 and not mev:
+                    for _ in range(_cnt - 1):
+                        measures.append({'sig': cur_sig, 'events': [], 'section': None,
+                                         'x0': x0, 'x1': x1, 'strip': rec, 'tempo': None,
+                                         'filler': True, 'num': None})
         for L in rec['lyrics']:
             all_lyr.append({**L, 'strip': rec})
     return measures, all_lyr
@@ -380,7 +665,7 @@ def fit_measure(meas):
     beats = []
     for e in evs:
         if e['rest'] is not None:
-            v = Fraction(1) if e['rest']['kind'] == 'q' else Fraction(1, 2)
+            v = {'q': Fraction(1), 'h': Fraction(2), 'w': Fraction(4)}.get(e['rest']['kind'], Fraction(1, 2))
             if e['rest'].get('dot'):
                 v *= Fraction(3, 2)
             beats.append({'rest': True, 'dur': v, 'notes': [], 'x': e['x']})
@@ -560,7 +845,9 @@ def build_song(track_data, title, artist, tempo):
         track.channel = guitarpro.MidiChannel()
         track.channel.channel = ti * 2
         track.channel.effectChannel = ti * 2 + 1
-        track.channel.instrument = 33 if is_bass else 25
+        _nl = td['name'].lower()
+        track.channel.instrument = (33 if is_bass else 27 if 'clean' in _nl else 25 if 'acoustic' in _nl
+                                    else 30 if ('dist' in _nl or 'heavy' in _nl) else 29)
         track.measures = []
         song.tracks.append(track)
         prev_frets = {}
@@ -647,19 +934,38 @@ def compute_lyric_times(measures, lyrics, tempo):
     for mi, m in enumerate(measures):
         t = mt[mi]
         spq = spqs[mi]
+        if m.get('strip') is not None and 'x0' in m:
+            # the barlines are timing points too: a syllable over bars where
+            # this part rests is placed by where it sits between them
+            beat_pts.append((id(m['strip']), float(m['x0']) + 1.0, mt[mi]))
+            beat_pts.append((id(m['strip']), float(m['x1']) - 1.0, mt[mi + 1]))
         for b in m['beats']:
-            if 'x' in b:
+            if 'x' in b and m.get('strip') is not None:
                 beat_pts.append((id(m['strip']), b['x'], t))
             t += float(b['dur']) * spq
+    by_strip = {}
+    for s_, x, t in beat_pts:
+        by_strip.setdefault(s_, []).append((x, t))
+    for v in by_strip.values():
+        v.sort()
     out = []
     for L in lyrics:
         sid = id(L['strip'])
-        xc = (L['x'] + L['x2']) / 2.0
-        cands = [(abs(x - xc), t) for s, x, t in beat_pts if s == sid]
-        if not cands:
+        pts = by_strip.get(sid)
+        if not pts:
             continue
-        cands.sort()
-        out.append({'t': cands[0][1], 'text': L['text'], 'sid': sid})
+        xl = float(L['x'])                     # a syllable is sung where it starts
+        near = min(pts, key=lambda p: abs(p[0] - xl))
+        if abs(near[0] - xl) <= 6:
+            t_ = near[1]
+        else:
+            lo = max((p for p in pts if p[0] <= xl), default=pts[0], key=lambda p: p[0])
+            hi = min((p for p in pts if p[0] >= xl), default=pts[-1], key=lambda p: p[0])
+            if hi[0] - lo[0] > 1e-6 and hi[1] >= lo[1]:
+                t_ = lo[1] + (hi[1] - lo[1]) * (xl - lo[0]) / (hi[0] - lo[0])
+            else:
+                t_ = near[1]
+        out.append({'t': t_, 'text': L['text'], 'sid': sid})
     out.sort(key=lambda o: o['t'])
     return out
 
@@ -1061,7 +1367,7 @@ def convert(pdf_paths, out_path=None, lrc_path=None):
         if first_meta is None:
             first_meta = (title, artist)
         strips = extract_strips(p)
-        recs = [recognize_strip(a) for a in strips]
+        recs = [recognize_strip(a, first=(i == 0)) for i, a in enumerate(strips)]
         recs = [r for r in recs if r]
         measures, lyr = build_measures(recs)
         for m in measures:
@@ -1077,6 +1383,10 @@ def convert(pdf_paths, out_path=None, lrc_path=None):
         for wn, wtext in warns:
             print('   warn measure %d: %s' % (wn, wtext))
         midis = tuning_to_midi(tuning)
+        try:
+            _by_num = number_measures(measures)
+        except Exception:
+            _by_num = None
         base = os.path.splitext(os.path.basename(p))[0].lower()
         name = None
         for key, label in (('bass', 'Bass'), ('lead', 'Lead'), ('rhythm', 'Rhythm'),
@@ -1086,9 +1396,67 @@ def convert(pdf_paths, out_path=None, lrc_path=None):
                 break
         if not name:
             name = 'Bass' if len(midis) <= 5 else 'Guitar'
-        track_data.append({'measures': measures, 'tuning': midis, 'name': name})
+        # the file's own name tells the three rhythm parts apart
+        _nice = re.sub(r'[_\-]+', ' ', os.path.splitext(os.path.basename(p))[0]).strip()
+        _nice = re.sub(r'(?i)^.*?\b(lead|rhythm|bass|guitar|acoustic|vocal)', r'\1', _nice).strip() or _nice
+        if len(_nice) <= 32 and name.lower() in _nice.lower():
+            name = _nice[:1].upper() + _nice[1:]
+        track_data.append({'measures': measures, 'tuning': midis, 'name': name, 'by_num': _by_num})
         if lyr and (all_lyrics is None or len(lyr) > len(all_lyrics)):
             all_lyrics, all_measures = lyr, measures
+            for _td in track_data:
+                _td.pop('_lyr_src', None)
+            track_data[-1]['_lyr_src'] = True
+
+    # line the tracks up by their printed bar numbers
+    if len(track_data) >= 1 and all(td.get('by_num') for td in track_data):
+        total = max(max(td['by_num']) for td in track_data)
+        votes = {}
+        for td in track_data:
+            for n_, m in td['by_num'].items():
+                if m.get('tempo'):
+                    votes.setdefault(n_, []).append(m['tempo'])
+        tmap = {}
+        for n_, vs in sorted(votes.items()):
+            tmap[n_] = max(set(vs), key=vs.count)
+        sv = {}
+        for td in track_data:
+            for n_, m in td['by_num'].items():
+                if m.get('section'):
+                    sv.setdefault(n_, []).append(m['section'])
+        secs = {}
+        for n_, vs in sorted(sv.items()):
+            # a label more tracks put here wins; a lone one next to a better-
+            # supported one is the same label read one bar off
+            best = max(set(vs), key=vs.count)
+            if any(abs(n_ - k) == 1 and len(sv[k]) > len(vs) for k in sv):
+                continue
+            secs[n_] = best
+        for td in track_data:
+            aligned, sig = [], None
+            for n_ in range(1, total + 1):
+                m = td['by_num'].get(n_)
+                if m is None:
+                    m = {'sig': sig, 'events': [], 'section': None, 'strip': None, 'tempo': None}
+                    fit_measure(m)
+                if 'beats' not in m:
+                    fit_measure(m)
+                sig = m.get('sig') or sig
+                m = dict(m)
+                m['tempo'] = tmap.get(n_)
+                m['section'] = secs.get(n_)
+                aligned.append(m)
+            td['measures'] = aligned
+            if td is not None and all_measures is not None and td.get('_lyr_src'):
+                all_measures = aligned
+        if all_lyrics is not None:
+            src = next((td for td in track_data if td.get('_lyr_src')), None)
+            if src is not None:
+                all_measures = src['measures']
+        tempo_candidates = [(n_ - 1, b_, 'all tracks') for n_, b_ in sorted(tmap.items())][:1]
+        if len(tmap) > 1:
+            print('tempo changes: ' + ', '.join('bar %d = %d' % (n_, b_) for n_, b_ in sorted(tmap.items())))
+        print('tracks lined up by their bar numbers: %d bars' % total)
 
     tempo = None
     if tempo_candidates:

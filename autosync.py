@@ -27,6 +27,9 @@ FPS = SR / HOP
 # Each STFT frame is centred half a window after its start, so an onset shows
 # up in the envelope about this much "early" - add it back to every offset.
 FRAME_DELAY = NFFT / (2.0 * SR)
+# patch_autosync_cal_v1: on 334 official songs the line-up lands bar 1 a
+# median 14 ms early (spread about +-5 ms) - added back to every result.
+CALIBRATION = 0.014
 CREATE_NO_WINDOW = 0x08000000 if __import__("os").name == "nt" else 0
 
 
@@ -45,7 +48,11 @@ _LAST_RMS = {}
 
 def onset_envelope(audio_path, ffmpeg):
     """Onset strength per frame (z-scored), frames at FPS per second."""
-    x = _decode(audio_path, ffmpeg)
+    return _envelope(_decode(audio_path, ffmpeg))
+
+
+def _envelope(x):
+    """onset_envelope() of decoded mono samples at SR."""
     # loudness per frame, kept for music_start()
     nfr = len(x) // HOP
     _LAST_RMS["rms"] = np.sqrt(np.mean(x[:nfr * HOP].reshape(nfr, HOP) ** 2, axis=1) + 1e-12)
@@ -278,14 +285,193 @@ def auto_align(audio_path, gp, track_indices, convert_track, ffmpeg, fit_tempo=F
     audio_dur = len(env) / FPS
     onsets = chart_onsets(gp, track_indices, convert_track)
     bt, _ = gp.bar_times(0.0)
-    bar_len = bt[0][1] * 60.0 / bt[0][2] if bt else 2.0
+    # a pickup bar 1 isn't a whole bar: use bar 2's metre
+    _q = bt[1][1] if (len(bt) > 1 and bt[1][1] > bt[0][1] + 1e-6) else (bt[0][1] if bt else 4.0)
+    bar_len = _q * 60.0 / bt[0][2] if bt else 2.0
     try:
-        n, d = gp.time_sig(gp.masterbars[0])
+        n, d = gp.time_sig(gp.masterbars[1 if (len(bt) > 1 and bt[1][1] > bt[0][1] + 1e-6) else 0])
         beat_len = bar_len / max(1, n)
     except Exception:
         beat_len = bar_len / 4.0
     scales = tuple(np.round(np.arange(0.96, 1.0401, 0.0025), 4)) if fit_tempo else (float(scale or 1.0),)
     off, s, z = align(env, onsets, audio_dur, scales, bar_len=bar_len, beat_len=beat_len,
                       current=current, chroma=chroma, notes=notes, hop=hop, cen=cen)
+    off = off + CALIBRATION
     log(f"  [autosync] bar 1 at {off:.3f}s, BPM scale x{s:.4f}, match strength {z:.1f}")
     return off, s, z
+
+
+# ---------------------------------------------------------------- tempo follow
+# patch_follow_v1: a band that didn't record to a click speeds up and slows
+# down; a tab has one steady tempo (or a few marks). Lined up as a whole, such
+# a song drifts seconds out of sync. follow_tempo() finds where every bar of
+# the tab starts in the recording instead, from the split guitar and bass
+# (note onsets + which pitches sound), with the tempo allowed to change only
+# smoothly from bar to bar. Checked against 6 songs charted by hand (CF staff
+# beat maps): songs recorded to a click keep the steady line-up (it's already
+# within ~10 ms); for the 4 without one, bars land a median ~15-20 ms from the
+# hand-made beat map instead of 0.2-2 s.
+FOLLOW_WIN = 4.0        # how far (s) a bar may sit from the steady line-up
+FOLLOW_RATIOS = (0.8, 1.25, 31)   # bar length vs the tab's, searched
+FOLLOW_TEMPO_W = 5.0    # cost of a bar's tempo differing from the tab's
+FOLLOW_SMOOTH_W = 3000.0  # cost of the tempo changing from one bar to the next
+FOLLOW_MIN_GAIN = 0.4   # how much better the followed timing must fit (onset strength)
+
+
+def _mono(paths, ffmpeg):
+    x = None
+    for p in paths:
+        y = _decode(p, ffmpeg)
+        if x is None:
+            x = y.copy()
+        else:
+            n = min(len(x), len(y))
+            x = x[:n] + y[:n]
+    return x
+
+
+def _chroma(x):
+    """Frame chroma (unit length per frame) of decoded mono samples, with the
+    recording's own tuning taken out; (C, hop, centre offset) in seconds."""
+    import truetune
+    mids, wts = truetune.spectral_peaks(x)
+    frames = truetune.spectral_peaks.frames
+    cents, _conf = truetune.estimate_cents(mids, wts)
+    nfr = int(frames.max()) + 1 if len(frames) else 1
+    C = np.zeros((nfr, 12))
+    np.add.at(C, (frames, np.round(mids - cents / 100.0).astype(np.int64) % 12), np.sqrt(wts))
+    C /= (np.linalg.norm(C, axis=1, keepdims=True) + 1e-9)
+    return C, truetune.HOP / truetune.SR, truetune.NFFT / 2.0 / truetune.SR
+
+
+def _bar_notes(gp, tracks, scale):
+    """Per played bar: [(place in bar 0..1, pitch class, length in bars)], plus
+    each bar's start (s after bar 1) and length at the steady line-up."""
+    import truetune
+    bt, _ = gp.bar_times(0.0, bpm_scale=scale)
+    st = np.array([b[0] for b in bt])
+    du = np.array([b[1] * 60.0 / b[2] for b in bt])
+    per = [[] for _ in bt]
+    for t, p, d in truetune.tab_notes(gp, tracks):
+        t = t / scale
+        b = int(np.searchsorted(st, t + 1e-6) - 1)
+        if 0 <= b < len(bt):
+            per[b].append(((t - st[b]) / du[b], int(p) % 12, (d / scale) / du[b]))
+    return st, du, per
+
+
+def _bar_scores(env, C, hop, cen, notes, T0, D):
+    """How well a bar's notes fit the recording for every start in T0 and
+    length in D: onset strength + pitch-class presence, each z-scored."""
+    fr = np.array([x[0] for x in notes]); pc = np.array([x[1] for x in notes])
+    dd = np.array([x[2] for x in notes])
+    T = T0[:, None, None] + fr[None, None, :] * D[None, :, None]
+    fi = np.clip(np.rint((T - FRAME_DELAY) * FPS).astype(int), 0, len(env) - 1)
+    e = env[fi].mean(-1)
+    cs = 0.0
+    for k in range(3):
+        Tk = T + np.minimum(dd[None, None, :] * D[None, :, None], 0.4) * (k + 0.5) / 3
+        ci = np.clip(np.rint((Tk - cen) / hop).astype(int), 0, len(C) - 1)
+        cs = cs + C[ci, np.broadcast_to(pc, Tk.shape)].mean(-1)
+    z = lambda v: (v - v.mean()) / (v.std() + 1e-9)
+    return z(e) + z(cs)
+
+
+def _onset_fit(env, per, starts, ends):
+    vals = []
+    for b, notes in enumerate(per):
+        if not notes:
+            continue
+        fr = np.array([x[0] for x in notes])
+        T = starts[b] + fr * (ends[b] - starts[b])
+        vals.append(env[np.clip(np.rint((T - FRAME_DELAY) * FPS).astype(int), 0, len(env) - 1)].mean())
+    return float(np.mean(vals)) if vals else 0.0
+
+
+def follow_tempo(stem_paths, gp, tracks, offset, scale, ffmpeg, log=print):
+    """Bar start times from the recording. stem_paths: the split guitar and
+    bass (notecheck.ensure_stems). offset/scale: the steady line-up (bar 1 in
+    seconds, BPM scale). Returns (bar1, warp) - warp[i] = where played bar i
+    starts, seconds after bar1, one extra entry for the end of the last bar -
+    or None when the steady line-up fits the recording as well (a song
+    recorded to a click), or there's nothing to go on."""
+    old_warp = getattr(gp, "warp", None)
+    gp.warp = None
+    try:
+        st, du, per = _bar_notes(gp, tracks, scale)
+    finally:
+        gp.warp = old_warp
+    if len(du) < 4 or sum(1 for p in per if p) < 4:
+        return None
+    x = _mono(stem_paths, ffmpeg)
+    env = _envelope(x)
+    C, hop, cen = _chroma(x)
+    del x
+    nb = len(du)
+    W = int(FOLLOW_WIN * FPS)
+    offs = np.arange(-W, W + 1)
+    S = len(offs)
+    lo, hi, nr = FOLLOW_RATIOS
+    lr = np.linspace(np.log(lo), np.log(hi), nr)
+    rs = np.exp(lr)
+    pen2 = FOLLOW_SMOOTH_W * (lr[None, :] - lr[:, None]) ** 2
+    pred = offset + st
+    rng = np.random.default_rng(0)
+    cost = np.zeros((S, nr))
+    back = []
+    for b in range(nb):
+        t0 = pred[b] + offs / FPS
+        d = du[b] * rs
+        notes = per[b]
+        if len(notes) > 32:
+            notes = [notes[i] for i in sorted(rng.choice(len(notes), 32, replace=False))]
+        sc = _bar_scores(env, C, hop, cen, notes, t0, d) if notes else np.zeros((S, nr))
+        if b == 0:
+            M = np.zeros((S, nr)); A = np.zeros((S, nr), dtype=int)
+        else:
+            X = cost[:, :, None] - pen2[None, :, :]
+            A = np.argmax(X, axis=1)
+            M = np.take_along_axis(X, A[:, None, :], 1)[:, 0, :]
+        tot = M + sc - FOLLOW_TEMPO_W * lr[None, :] ** 2
+        nxt = pred[b] + du[b] if b + 1 >= nb else pred[b + 1]
+        k = np.rint((t0[:, None] + d[None, :] - nxt) * FPS).astype(int) + W
+        ok = (k >= 0) & (k < S)
+        ss, rr = np.nonzero(ok)
+        key = k[ok] * nr + rr
+        vv = tot[ok]
+        order = np.lexsort((vv, key))
+        last = np.r_[key[order][1:] != key[order][:-1], True]
+        sel = order[last]
+        new = np.full(S * nr, -np.inf); arg = np.full(S * nr, -1)
+        new[key[sel]] = vv[sel]
+        arg[key[sel]] = ss[sel] * nr + A[ss[sel], rr[sel]]
+        back.append(arg)
+        cost = new.reshape(S, nr)
+    s, r = divmod(int(np.argmax(cost)), nr)
+    end = pred[-1] + du[-1] + offs[s] / FPS
+    out = np.zeros(nb)
+    for b in range(nb - 1, -1, -1):
+        a = int(back[b][s * nr + r])
+        if a < 0:
+            return None
+        s0, rp = divmod(a, nr)
+        out[b] = pred[b] + offs[s0] / FPS
+        s, r = s0, rp
+    # smooth out the frame-by-frame steps (+-1 bar)
+    o = out - pred
+    o = np.array([o[max(0, i - 1): i + 2].mean() for i in range(nb)])
+    out = pred + o
+    ends = np.r_[out[1:], end]
+    steady_ends = np.r_[pred[1:], pred[-1] + du[-1]]
+    fit_steady = _onset_fit(env, per, pred, steady_ends)
+    fit_follow = _onset_fit(env, per, out, ends)
+    drift = float(np.max(np.abs(o)))
+    log(f"  [sync] following the recording's tempo: bars fit {fit_follow:.2f} vs "
+        f"{fit_steady:.2f} at a steady tempo (bars up to {drift:.2f}s apart)")
+    if fit_follow - fit_steady < FOLLOW_MIN_GAIN:
+        return None
+    bar1 = float(out[0])
+    warp = [float(t - bar1) for t in out] + [float(end - bar1)]
+    if any(b <= a for a, b in zip(warp, warp[1:])):
+        return None
+    return bar1, warp

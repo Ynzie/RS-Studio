@@ -92,84 +92,152 @@ def _write_dds_bgra8(path, width, height, pixels):
         f.write(pixels)
 
 
+# Bold fonts for plain (Latin) lyrics, then the broad-coverage ones.
+_LATIN_FONTS = [
+    r"C:\Windows\Fonts\arialbd.ttf", r"C:\Windows\Fonts\segoeuib.ttf",
+    r"C:\Windows\Fonts\tahomabd.ttf", r"C:\Windows\Fonts\verdanab.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+]
+
+# The layout of DLC Builder's Font Generator (iminashi/RocksmithFontGenerator):
+GLYPH_HEIGHT = 52          # every glyph cell is this tall
+GLYPH_MARGIN = 8           # empty space left and right of a glyph in its cell
+FONT_SIZE = 31             # pixels
+SHADOW_DEPTH, SHADOW_DIR, SHADOW_BLUR = 4.0, 310.0, 2.0
+
+
 def generate(lyric_lines, out_dir, base_name, log=print, font_hint=None,
-             cell=64, tex_w=1024):
-    """Render a glyph atlas + glyph definitions for the characters in lyric_lines.
+             cell=None, tex_w=None):
+    """Render a lyric font the way DLC Builder's Font Generator does: glyphs on
+    one baseline in cells 52 px tall, red with a blue drop shadow, each with a
+    tight inner box (what Rocksmith spaces letters by) and an outer box 8 px
+    wider on both sides.
     Returns {"dds":path, "glyphs":path, "chars":n} or None on failure."""
+    import math
     try:
-        from PIL import Image, ImageFont, ImageDraw
+        from PIL import Image, ImageFont, ImageDraw, ImageFilter, ImageChops
     except Exception as e:
         log(f"  [font] Pillow not available: {e}")
         return None
 
-    # unique characters (keep one space glyph)
-    chars, seen = [], set()
+    seen = set()
     for line in lyric_lines:
         for ch in line:
-            if ch in "\r\n\t":
-                continue
-            if ch not in seen:
+            if ch not in "\r\n\t":
                 seen.add(ch)
-                chars.append(ch)
-    if " " not in seen:
-        chars.append(" ")
-    if not chars:
-        return None
+    seen.add(" ")
+    chars = sorted(seen)
 
-    font_path = _find_font(font_hint)
+    latin = all(ord(c) <= _LATIN_MAX for c in chars)
+    font_path = None
+    for f in ([font_hint] if font_hint else []) + (_LATIN_FONTS if latin else []) + _FONT_CANDIDATES + _LATIN_FONTS:
+        if f and os.path.isfile(f):
+            font_path = f
+            break
     if not font_path:
-        log("  [font] no Unicode-capable font found on this system — cannot build "
-            "custom lyric font. Install/point to a font (e.g. Noto Sans).")
+        log("  [font] no usable font found on this system - cannot build the lyric font.")
         return None
-    fnt = ImageFont.truetype(font_path, int(cell * 0.8))
+    fnt = ImageFont.truetype(font_path, FONT_SIZE)
+    ascent, descent = fnt.getmetrics()
+    line_h = ascent + descent
+    gh = max(GLYPH_HEIGHT, line_h + 8)
+    top_pad = (gh - line_h) / 2.0
+    dx = SHADOW_DEPTH * math.cos(math.radians(SHADOW_DIR))
+    dy = -SHADOW_DEPTH * math.sin(math.radians(SHADOW_DIR))
 
-    cols = max(1, tex_w // cell)
-    rows = (len(chars) + cols - 1) // cols
-    tex_h = _po2(rows * cell)
+    def layout(tw, th):
+        x = y = 0
+        cells = []
+        for ch in chars:
+            adv = int(math.ceil(fnt.getlength(ch)))
+            w = adv + 2 * GLYPH_MARGIN
+            if x + w > tw:
+                x, y = 0, y + gh
+            if y + gh >= th:
+                return None
+            cells.append((ch, x, y, w, adv))
+            x += w
+        return cells
 
-    img = Image.new("RGBA", (tex_w, tex_h), (255, 255, 255, 0))
-    draw = ImageDraw.Draw(img)
-    glyphs = []
-    for i, ch in enumerate(chars):
-        cx, cy = (i % cols) * cell, (i // cols) * cell
-        try:
-            bb = draw.textbbox((0, 0), ch, font=fnt)
-        except Exception:
-            bb = (0, 0, cell, cell)
-        gw, gh = bb[2] - bb[0], bb[3] - bb[1]
-        ix0 = cx + max(0, (cell - gw) // 2)
-        iy0 = cy + max(0, (cell - gh) // 2)
-        draw.text((ix0 - bb[0], iy0 - bb[1]), ch, font=fnt, fill=(255, 255, 255, 255))
-        ix1, iy1 = ix0 + gw, iy0 + gh
-        glyphs.append((ch,
-                       cx / tex_w, cy / tex_h, (cx + cell) / tex_w, (cy + cell) / tex_h,
-                       ix0 / tex_w, iy0 / tex_h, ix1 / tex_w, iy1 / tex_h))
+    cells = None
+    for tw, th in ((512, 512), (512, 1024), (1024, 1024), (2048, 2048)):
+        cells = layout(tw, th)
+        if cells is not None:
+            break
+    if cells is None:
+        log("  [font] too many different characters for one lyric font.")
+        return None
 
-    if FLIP_V:
-        img = img.transpose(Image.FLIP_TOP_BOTTOM)
-        glyphs = [(ch, oxn, 1 - oyx, oxx, 1 - oyn, ixn, 1 - iyx, ixx, 1 - iyn)
-                  for (ch, oxn, oyn, oxx, oyx, ixn, iyn, ixx, iyx) in glyphs]
+    glyph_a = Image.new("L", (tw, th), 0)       # the letters
+    shadow_a = Image.new("L", (tw, th), 0)      # their drop shadows
+    inner, outer = {}, {}
+    for ch, x, y, w, adv in cells:
+        if ch.isspace():
+            r = (x + GLYPH_MARGIN, y + top_pad, x + GLYPH_MARGIN + adv, y + top_pad + line_h)
+            inner[ch] = outer[ch] = r
+            continue
+        g = Image.new("L", (w, gh), 0)
+        ImageDraw.Draw(g).text((GLYPH_MARGIN, top_pad + ascent), ch, font=fnt, fill=255, anchor="ls")
+        sh = ImageChops.offset(g, int(round(dx)), int(round(dy)))
+        # nothing wraps round: clear what the offset pushed in from the far edge
+        if int(round(dx)) > 0:
+            sh.paste(0, (0, 0, int(round(dx)), gh))
+        if int(round(dy)) > 0:
+            sh.paste(0, (0, 0, w, int(round(dy))))
+        sh = sh.filter(ImageFilter.GaussianBlur(SHADOW_BLUR / 2.0))
+        both = ImageChops.lighter(g, sh).point(lambda v: 255 if v > 0 else 0)
+        bb = both.getbbox()
+        glyph_a.paste(g, (x, y))
+        shadow_a.paste(sh, (x, y))
+        if bb is None:
+            inner[ch] = outer[ch] = (x, y, x + w, y + gh)
+            continue
+        ir = (x + bb[0], y + bb[1], x + bb[2], min(y + gh, y + bb[3] + 1))
+        inner[ch] = ir
+        outer[ch] = (max(0, ir[0] - GLYPH_MARGIN), y, min(tw, ir[2] + GLYPH_MARGIN), y + gh)
+
+    # red letters over blue shadows, straight alpha
+    ga, sa = glyph_a.tobytes(), shadow_a.tobytes()
+    px = bytearray(tw * th * 4)
+    for k in range(tw * th):
+        g, s_ = ga[k], sa[k]
+        if not (g or s_):
+            continue
+        sb = s_ * (255 - g) // 255
+        a = g + sb
+        px[4 * k] = min(255, sb * 255 // a)          # B
+        px[4 * k + 2] = min(255, g * 255 // a)       # R
+        px[4 * k + 3] = a
+    img = Image.frombytes("RGBA", (tw, th), bytes(px), "raw", "BGRA")
 
     dds_path = os.path.join(out_dir, base_name + ".dds")
-    _write_dds_bgra8(dds_path, tex_w, tex_h, img.tobytes("raw", "BGRA"))
+    try:
+        img.save(dds_path, format="DDS", pixel_format="DXT5")     # what the Font Generator writes
+        with open(dds_path, "rb") as _f:
+            if _f.read(4) != b"DDS ":
+                raise ValueError("not a DDS")
+    except Exception:
+        _write_dds_bgra8(dds_path, tw, th, bytes(px))
 
     def _esc(c):
         return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}.get(c, c)
 
     xml = ['<?xml version="1.0" encoding="utf-8"?>',
-           f'<GlyphDefinitions TextureWidth="{tex_w}" TextureHeight="{tex_h}">']
-    for (ch, oxn, oyn, oxx, oyx, ixn, iyn, ixx, iyx) in glyphs:
+           f'<GlyphDefinitions TextureWidth="{tw}" TextureHeight="{th}">']
+    for ch in chars:
+        (ix0, iy0, ix1, iy1), (ox0, oy0, ox1, oy1) = inner[ch], outer[ch]
         xml.append(
             f'  <GlyphDefinition Symbol="{_esc(ch)}" '
-            f'InnerYMin="{iyn:.6f}" InnerYMax="{iyx:.6f}" '
-            f'InnerXMin="{ixn:.6f}" InnerXMax="{ixx:.6f}" '
-            f'OuterYMin="{oyn:.6f}" OuterYMax="{oyx:.6f}" '
-            f'OuterXMin="{oxn:.6f}" OuterXMax="{oxx:.6f}"/>')
+            f'InnerYMin="{iy0 / th:.6f}" InnerYMax="{iy1 / th:.6f}" '
+            f'InnerXMin="{ix0 / tw:.6f}" InnerXMax="{ix1 / tw:.6f}" '
+            f'OuterYMin="{oy0 / th:.6f}" OuterYMax="{oy1 / th:.6f}" '
+            f'OuterXMin="{ox0 / tw:.6f}" OuterXMax="{ox1 / tw:.6f}"/>')
     xml.append("</GlyphDefinitions>")
     glyphs_path = os.path.join(out_dir, base_name + ".glyphs.xml")
     with open(glyphs_path, "w", encoding="utf-8") as f:
         f.write("\n".join(xml))
 
-    log(f"  [font] custom lyric font: {len(chars)} glyphs, {tex_w}x{tex_h} "
+    log(f"  [font] custom lyric font: {len(chars)} glyphs, {tw}x{th} "
         f"({os.path.basename(font_path)})")
     return {"dds": dds_path, "glyphs": glyphs_path, "chars": len(chars)}

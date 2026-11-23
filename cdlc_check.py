@@ -686,3 +686,172 @@ def audio_quality_note(path, ffmpeg):
         return (f"  [audio] Streaming-quality audio (detail up to {khz:.1f} kHz) - fine to play; CustomsForge "
                 "uploads need official audio.")
     return f"  [audio] ✓ Good audio - detail up to {khz:.1f} kHz (high-quality stream or better)."
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Charter's rules (github.com/Lordszynencja/Charter - its Errors tab) that DLC
+# Builder's check doesn't have. The staff charts pass all of these.
+# ────────────────────────────────────────────────────────────────────────────
+CHARTER_MESSAGES = {
+    "NO_SECTIONS": "no sections",
+    "NO_COUNT_PHRASE": "no COUNT phrase",
+    "NO_END_PHRASE": "no END phrase",
+    "SECTION_WITHOUT_PHRASE": "a section doesn't start on a phrase",
+    "FHP_TOO_CLOSE": "two hand positions less than 5 ms apart",
+    "FHP_TOP_FRET_TOO_HIGH": "hand position reaches past fret 24",
+    "FHP_BELOW_CAPO": "hand position at or below the capo",
+    "NOTE_WITHOUT_FHP": "note before the first hand position",
+    "NOTE_IN_WRONG_FHP": "note outside the hand position's frets",
+    "FIRST_FINGER_NOT_ON_FIRST_FHP_FRET": "chord's index finger isn't on the hand position's fret",
+    "SLIDE_FROM_OPEN_STRING": "slide from an open string",
+    "PITCHED_SLIDE_NOT_LINKED": "slide to a fret that isn't linked to the note it lands on",
+    "HAMMER_ON_ON_FRET_ZERO": "hammer-on onto an open string",
+    "TAP_ON_FRET_ZERO": "tap on an open string",
+    "PULL_OFF_WITHOUT_NOTE_BEFORE": "pull-off with no note before it on that string",
+    "PULL_OFF_ON_HIGHER_EQUAL_FRET": "pull-off to the same or a higher fret",
+    "LINKED_NOTE_HAS_NO_LENGTH": "linked note with no length",
+    "SOUND_PAST_LAST_PHRASE": "note after the last phrase",
+    "SOUND_SPLIT_BY_PHRASE": "note still ringing when the next phrase starts",
+    "CHORD_WITH_NOTE_TAILS": "chord of 3+ notes with tails but no technique on them",
+    "TEMPLATE_FIRST_FINGER_NOT_LOWEST": "chord shape: index finger isn't on the lowest fret",
+    "TEMPLATE_FINGER_ON_OPEN": "chord shape: a finger set on an open string",
+    "TEMPLATE_FRETTED_NO_FINGER": "chord shape: a fretted string without a finger",
+}
+
+import collections, bisect
+import xml.etree.ElementTree as ET
+def _cF(e,k,d=0.0):
+    v=e.get(k); return float(v) if v not in (None,'') else d
+def _cI(e,k,d=0):
+    v=e.get(k); return int(float(v)) if v not in (None,'') else d
+def _charter_raw(path):
+    r=ET.parse(path).getroot(); out=collections.Counter(); ex={}
+    def add(code,t):
+        out[code]+=1; ex.setdefault(code,[]).append(round(t,2))
+    capo=_cI(r.find('capo'),'',0) if False else int(float((r.findtext('capo') or 0)))
+    tmpl=[]
+    for ct in r.find('chordTemplates') if r.find('chordTemplates') is not None else []:
+        tmpl.append(([_cI(ct,'fret%d'%s,-1) for s in range(6)],[_cI(ct,'finger%d'%s,-1) for s in range(6)],ct.get('chordName','')))
+    if r.find('phraseIterations') is None: return collections.Counter({'NOT_ARRANGEMENT':1}),{}
+    phrases=sorted(_cF(p,'time') for p in r.find('phraseIterations'))
+    ph_names=[p.get('name') for p in r.find('phrases')]
+    it=[(_cF(p,'time'),ph_names[_cI(p,'phraseId')]) for p in r.find('phraseIterations')]
+    secs=[(_cF(s,'startTime'),s.get('name')) for s in r.find('sections')]
+    if not secs: add('NO_SECTIONS',0)
+    if not any(n=='COUNT' for _,n in it): add('NO_COUNT_PHRASE',0)
+    if not any(n=='END' for _,n in it): add('NO_END_PHRASE',0)
+    pt=set(round(t,3) for t,_ in it)
+    for t,n in secs:
+        if round(t,3) not in pt: add('SECTION_WITHOUT_PHRASE',t)
+    levels=r.find('levels')
+    lv=max(levels,key=lambda l:len(l.find('notes'))+len(l.find('chords')))
+    anchors=sorted((_cF(a,'time'),_cI(a,'fret'),_cI(a,'width',4)) for a in lv.find('anchors'))
+    at=[a[0] for a in anchors]
+    hs=sorted((_cF(h,'startTime'),_cF(h,'endTime'),_cI(h,'chordId')) for h in lv.find('handShapes'))
+    for i in range(len(anchors)-1):
+        if anchors[i+1][0]-anchors[i][0]<0.005: add('FHP_TOO_CLOSE',anchors[i][0])
+    for t,f,w in anchors:
+        if f+w-1>24: add('FHP_TOP_FRET_TOO_HIGH',t)
+        if f<=capo and capo: add('FHP_BELOW_CAPO',t)
+    # sounds: per-string note list
+    snd=[]
+    for n in lv.find('notes'):
+        snd.append((_cF(n,'time'),'n',[n],None))
+    for c in lv.find('chords'):
+        cid=_cI(c,'chordId'); cn=list(c.findall('chordNote'))
+        snd.append((_cF(c,'time'),'c',cn,cid))
+    snd.sort(key=lambda x:x[0])
+    _ons=[x[0] for x in snd]
+    last={}   # string -> (fret, note el)
+    for t,kind,notes,cid in snd:
+        i=bisect.bisect_right(at,t+1e-4)-1
+        fhp=anchors[i] if i>=0 else None
+        if kind=='c':
+            fr,fg,_=tmpl[cid]
+            strs=[s for s in range(6) if fr[s]>=0]
+            nn={_cI(n,'string'):n for n in notes}
+            def fret(s): return fr[s]
+        if fhp is None: add('NOTE_WITHOUT_FHP',t)
+        else:
+            lo,hi=fhp[1],fhp[1]+fhp[2]-1
+            if kind=='n':
+                f=_cI(notes[0],'fret')
+                if f>capo and (f<lo or f>hi): add('NOTE_IN_WRONG_FHP',t)
+            else:
+                bad=False; ff=False
+                for s in strs:
+                    if fg[s]==1 and fr[s]!=lo: ff=True
+                    if fr[s]>capo and (fr[s]<lo or fr[s]>hi): bad=True
+                if ff: add('FIRST_FINGER_NOT_ON_FIRST_FHP_FRET',t)
+                elif bad: add('NOTE_IN_WRONG_FHP',t)
+        _open_chord = kind=='c' and any(fr[s]==0 for s in strs)
+        items=[(_cI(n,'string'),_cI(n,'fret'),n) for n in notes] if kind=='n' or notes else [(s,fr[s],None) for s in strs]
+        for s,f,n in items:
+            if n is None: last[s]=(f,None); continue
+            sus=_cF(n,'sustain'); st=_cI(n,'slideTo',-1); su=_cI(n,'slideUnpitchTo',-1); ln=_cI(n,'linkNext')
+            if st>0:
+                if f==0: add('SLIDE_FROM_OPEN_STRING',t)
+                # a chord sliding around a ringing open string is written
+                # unlinked in many official charts - not flagged
+                if not ln and not _open_chord: add('PITCHED_SLIDE_NOT_LINKED',t)
+            if _cI(n,'hammerOn') and f==0: add('HAMMER_ON_ON_FRET_ZERO',t)
+            if _cI(n,'tap') and f==0: add('TAP_ON_FRET_ZERO',t)
+            if _cI(n,'pullOff'):
+                if s not in last: add('PULL_OFF_WITHOUT_NOTE_BEFORE',t)
+                elif last[s][0]<=f: add('PULL_OFF_ON_HIGHER_EQUAL_FRET',t)
+            if s in last and last[s][1] is not None and _cI(last[s][1],'linkNext') and sus<=0: add('LINKED_NOTE_HAS_NO_LENGTH',t)
+            end=t+sus
+            j=bisect.bisect_right(phrases,t+1e-4)
+            if j>=len(phrases): add('SOUND_PAST_LAST_PHRASE',t)
+            elif end>phrases[j]+0.002:
+                # a last note left ringing into a part with nothing to play is fine
+                _pe = phrases[j+1] if j+1<len(phrases) else 1e9
+                if bisect.bisect_left(_ons,_pe-1e-3) > bisect.bisect_left(_ons,phrases[j]-1e-3):
+                    add('SOUND_SPLIT_BY_PHRASE',t)
+            last[s]=(f,n)
+        if kind=='c' and len(notes)>2 and not _open_chord:
+            for n in notes:
+                if _cF(n,'sustain')>0 and not (_cI(n,'linkNext') or _cI(n,'tremolo') or _cI(n,'vibrato') or _cI(n,'slideTo',-1)>0 or _cI(n,'slideUnpitchTo',-1)>0 or n.find('bendValues') is not None):
+                    add('CHORD_WITH_NOTE_TAILS',t); break
+    used=set(c for _,k,_,c in snd if k=='c')
+    for cid in used:
+        fr,fg,nm=tmpl[cid]
+        fretted=[fr[s] for s in range(6) if fr[s]>capo]
+        lowest=min(fretted) if fretted else 0
+        for s in range(6):
+            if fr[s]<0: continue
+            if fr[s]>lowest and fg[s]==1: add('TEMPLATE_FIRST_FINGER_NOT_LOWEST',cid); continue
+            op=fr[s]<=capo; has=fg[s]>=0
+            if op and has: add('TEMPLATE_FINGER_ON_OPEN',cid)
+            if not op and not has: add('TEMPLATE_FRETTED_NO_FINGER',cid)
+    return out,ex
+
+
+def check_charter(path):
+    """Charter's extra rules for one arrangement XML -> [(code, message, [times])]."""
+    counts, ex = _charter_raw(path)
+    return [(c, CHARTER_MESSAGES.get(c, c), ex.get(c, [])) for c in counts if c != "NOT_ARRANGEMENT"]
+
+
+def charter_report(xmls, log=print):
+    """Log Charter's extra rules for every arrangement of a build.
+    xmls: the same list check_build takes. Returns [(label, code, message, times)]."""
+    def _mmss(t):
+        return "%d:%04.1f" % (int(t // 60), t % 60)
+    found = []
+    for item in xmls:
+        path, label = item[0], item[1]
+        try:
+            for code, msg, times in check_charter(path):
+                found.append((label, code, msg, times))
+        except Exception as e:
+            log(f"  [charter] {label}: couldn't check ({e})")
+    if not found:
+        log("  [charter] ✓ Charter's rules: no issues.")
+        return found
+    log(f"  [charter] ⚠ Charter (the chart editor) would flag {sum(len(f[3]) for f in found)} thing(s):")
+    for label, code, msg, times in found:
+        _tpl = code.startswith("TEMPLATE_")
+        where = "" if _tpl else " at " + ", ".join(_mmss(t) for t in times[:4]) + (" ..." if len(times) > 4 else "")
+        log(f"  [charter]   {label:<12} {len(times)}x {msg}{where}")
+    return found
